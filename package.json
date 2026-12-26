@@ -1,0 +1,11 @@
+{
+  "name": "subagent-goal-gate",
+  "version": "1.0.0",
+  "description": "OpenCode plugin: per-subagent goal gate that forces each governed session to back every finished answer with a fresh VAR-LEDGER citing real offline-archive files, rejects lazy 'nothing found' closes, and (with archlog.py) enforces per-HTTP-request archive references.",
+  "type": "module",
+  "exports": { ".": "./index.js" },
+  "files": ["index.js", "archlog.py", "README.md"],
+  "scripts": { "test": "node test/test.mjs" },
+  "license": "MIT",
+  "dependencies": { "@opencode-ai/plugin": "*" }
+}

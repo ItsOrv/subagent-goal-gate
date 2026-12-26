@@ -1,0 +1,324 @@
+import { appendFileSync, existsSync, readFileSync, writeFileSync, renameSync } from "node:fs"
+
+// Paths are configurable via env so the plugin is reusable on any machine/project.
+//   SUBAGENT_GATE_ROOT  : base working dir            (default "C:\\bug bounty")
+//   SUBAGENT_GATE_V32   : control dir for logs/state  (default <ROOT>\\research\\v32)
+//   SUBAGENT_GATE_ARCHIVE: archive root the ledger paths must resolve under
+const E = (typeof process !== "undefined" && process.env) ? process.env : {}
+const ROOT = E.SUBAGENT_GATE_ROOT || "C:\\bug bounty"
+const V32 = E.SUBAGENT_GATE_V32 || (ROOT + "\\research\\v32")
+const LOG = V32 + "\\plugin-gate.log"
+const ENABLE = V32 + "\\plugin-gate.enabled"
+const STATE_FILE = V32 + "\\plugin-gate-state.json"
+const ARCH_ROOT = E.SUBAGENT_GATE_ARCHIVE || (ROOT + "\\security-archive-complete-2026-12-20")
+const POLL_MS = 20_000
+const RENUDGE_MS = 120_000       // re-nudge an unresolved session no faster than this
+const BACKOFF_AFTER = 6          // after this many unresolved nudges, slow down (never fully silent)
+const BACKOFF_MS = 600_000
+const STEER_AFTER = 2            // after this many ignored nudges, escalate delivery queue -> steer (wake idle)
+const INACTIVE_LOG_MS = 120_000
+const STATE_TTL_MS = 86_400_000  // prune persisted entries untouched for a day
+const FINAL_FINISH = new Set(["stop", "end_turn", "length", "content-filter"])
+// "give-up" language a lazy subagent uses to close a turn without really searching the archive.
+const GIVEUP_RE = /\b(no|not|nothing|none|couldn'?t|could not|unable to)\b[^.\n]{0,45}\b(found|find|match|matching|relevant|suitable|applicable|appropriate|exist|exists|available|payload|script|technique|vector|gadget)\b|not (found|present|available) in (the )?(archive|folder|repo-extracts|offline)/i
+// Evidence the subagent actually consulted the RIGHT index files (not a shallow grep):
+// a decision-map or a category README under the archive.
+const STRONG_EVIDENCE_RE = /playbooks[\\/][a-z0-9]+-decision-map\.md|PayloadsAllTheThings[\\/][^|\r\n`]+[\\/]README\.md|hacktricks[\\/]pentesting-web[\\/]/i
+
+function log(...a) { try { appendFileSync(LOG, new Date().toISOString() + " " + a.join(" ") + "\n") } catch {} }
+function enabled() { try { return existsSync(ENABLE) } catch { return false } }
+
+// ── pure helpers (exported for tests) ───────────────────────────────────────
+
+function textOf(m) {
+  if (!m) return ""
+  if (typeof m.text === "string") return m.text
+  let out = ""
+  if (Array.isArray(m.content)) for (const c of m.content) if (c && c.type === "text" && typeof c.text === "string") out += c.text + "\n"
+  return out
+}
+
+function norm(p) { return p.replace(/\//g, "\\").replace(/[",;:)\]*`]+$/, "").trim() }
+function resolveArchivePath(x) {
+  x = x.trim().replace(/^[`"'*]+|[`"'*]+$/g, "")
+  let full
+  if (/^[A-Za-z]:\\/.test(x)) full = x
+  else if (x.startsWith("security-archive-complete-2026-12-20")) full = ROOT + "\\" + x
+  else full = ARCH_ROOT + "\\" + x
+  return norm(full)
+}
+const PATH_RE = /(?:[A-Za-z]:\\[^|\r\n`]*?security-archive-complete-2026-12-20\\[^|\r\n`]+|security-archive-complete-2026-12-20[\\/][^|\r\n`]+|(?:repo-extracts|assets|pages)[\\/][^|\r\n`]+)/g
+const HEADER_FIRST = new Set(["variable", "var", "متغیر", ""])
+
+function djb2(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(36) }
+
+// Robust: a "data row" is any table-ish line whose first cell is a non-empty, non-header token
+// AND which contains a real on-disk archive path. Header/separator rows naturally fail (no real path).
+// Returns real data-row count and a signature of the normalized rows (for novelty checks).
+// A "data row" = a table line (>=3 cells) with a non-empty, non-header first cell.
+// A valid ledger = VAR-LEDGER marker + >=1 data row + >=1 real on-disk archive path ANYWHERE in the
+// answer (path may be inside the row OR in an evidence block — fixes format rigidity).
+// Signature for novelty = the set of row VARIABLES + the set of real PATHS only; volatile cells
+// (payload/diff/counters) are excluded, so a trivial one-char tweak cannot fake novelty.
+function parseLedger(text, exists = existsSync) {
+  const vars = new Set()
+  let dataRows = 0
+  for (const ln of text.split(/\r?\n/)) {
+    if ((ln.match(/\|/g) || []).length < 2) continue
+    let cells = ln.split("|").map(c => c.trim())
+    if (cells.length && cells[0] === "") cells = cells.slice(1)
+    if (cells.length && cells[cells.length - 1] === "") cells = cells.slice(0, -1)
+    if (cells.length < 3) continue                                      // need a real ledger row, not "| x |"
+    if (/^[-\s:]+$/.test(cells.join(""))) continue                      // separator
+    const first = (cells[0] || "").toLowerCase()
+    if (HEADER_FIRST.has(first)) continue                               // header / empty first cell
+    dataRows++
+    vars.add(first.replace(/\s+/g, " "))
+  }
+  const realPaths = new Set()
+  let m
+  PATH_RE.lastIndex = 0
+  while ((m = PATH_RE.exec(text)) !== null) {
+    const full = resolveArchivePath(m[0])
+    if (full.length > 40 && exists(full)) realPaths.add(full.toLowerCase())
+  }
+  const ok = dataRows >= 1 && realPaths.size >= 1
+  const sig = ok ? djb2([...vars].sort().join("|") + "##" + [...realPaths].sort().join("|")) : ""
+  return { dataRows, realPaths: realPaths.size, sig, ok }
+}
+
+function checkContract(text, exists = existsSync) {
+  if (!/VAR-LEDGER/i.test(text)) return { ok: false, reason: "missing VAR-LEDGER block", realRows: 0, sig: "" }
+  const r = parseLedger(text, exists)
+  if (r.ok) return { ok: true, reason: "ok rows=" + r.dataRows + " paths=" + r.realPaths, realRows: r.dataRows, sig: r.sig }
+  if (!r.dataRows) return { ok: false, reason: "VAR-LEDGER present but no data rows (need variable|class|…)", realRows: 0, sig: "" }
+  return { ok: false, reason: "no real on-disk archive path in the answer", realRows: r.dataRows, sig: "" }
+}
+
+// Per-session GOAL: the user types `GOAL: <text>` as a message in that subagent's session.
+// The gate only governs sessions that have a GOAL (reusable, per-session, text-driven — like /goal).
+// Latest GOAL wins; text runs to a blank line or end.
+function getGoal(items) {
+  if (!Array.isArray(items)) return ""
+  for (let i = items.length - 1; i >= 0; i--) {
+    const m = items[i]
+    if (!m || m.type !== "user") continue
+    const t = textOf(m)
+    const mm = t.match(/GOAL:\s*([\s\S]*?)(?:\n\s*\n|$)/i)
+    if (mm && mm[1].trim()) return mm[1].trim()
+  }
+  return ""
+}
+
+function isGiveup(text) { return GIVEUP_RE.test(text) }
+// Did the answer cite a REAL decision-map / category README / hacktricks page (deep search), not a shallow grep?
+function hasStrongEvidence(text, exists = existsSync) {
+  let m
+  PATH_RE.lastIndex = 0
+  while ((m = PATH_RE.exec(text)) !== null) {
+    if (!STRONG_EVIDENCE_RE.test(m[0])) continue
+    const full = resolveArchivePath(m[0])
+    if (full.length > 40 && exists(full)) return true
+  }
+  return false
+}
+
+// Robust delivery: try the chosen mode; if it throws (e.g. steer on a non-running turn), fall back to queue.
+async function sendWithFallback(sp, sid, text, delivery) {
+  try { await sp(sid, text, delivery); return { sent: true, via: delivery } }
+  catch (e) {
+    if (delivery !== "queue") { try { await sp(sid, text, "queue"); return { sent: true, via: "queue(fallback)" } } catch (e2) { return { sent: false, via: "none", err: String(e2?.message || e2).slice(0, 120) } } }
+    return { sent: false, via: "none", err: String(e?.message || e).slice(0, 120) }
+  }
+}
+
+// Evaluate the session's last completed answer. Pure. Governs only if the session has a GOAL. {action,id,reason,sig,goal}
+function decide(items, exists = existsSync) {
+  if (!Array.isArray(items) || !items.length) return { action: "skip", reason: "empty" }
+  const goal = getGoal(items)
+  if (!goal) return { action: "skip", reason: "no GOAL set for this session (ungoverned)" }
+  let lastAsstIdx = -1
+  for (let i = items.length - 1; i >= 0; i--) if (items[i] && items[i].type === "assistant") { lastAsstIdx = i; break }
+  if (lastAsstIdx === -1) return { action: "skip", reason: "no assistant yet", goal }
+  const lastAsst = items[lastAsstIdx]
+  const settled = items.slice(lastAsstIdx + 1).some(i => i && (i.type === "idle" || i.type === "user"))
+  if (lastAsst.finish === "tool-calls" && !settled) return { action: "skip", reason: "mid-turn (tool-calls)", goal }
+  let ans = null
+  for (let i = items.length - 1; i >= 0; i--) { const m = items[i]; if (m && m.type === "assistant" && FINAL_FINISH.has(m.finish)) { ans = m; break } }
+  if (!ans) return { action: "nudge", id: lastAsst.id || "no-answer", reason: "no finished answer with a VAR-LEDGER yet", sig: "", goal }
+  const text = textOf(ans)
+  // Anti-laziness: a "nothing found" close is rejected unless it proves a deep search (decision-map / README / hacktricks).
+  if (isGiveup(text) && !hasStrongEvidence(text, exists))
+    return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — the offline archive almost certainly has this. Open playbooks/<class>-decision-map.md AND the matching PayloadsAllTheThings/<class>/README.md (and hacktricks/pentesting-web) for THIS variable's class before claiming absence; cite the exact files in the ledger", sig: "", goal }
+  const chk = checkContract(text, exists)
+  if (chk.ok) return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
+  return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal }
+}
+
+// Fold timing / novelty / delivery into a final plan for one session. Pure & testable.
+function plan(items, st, now, exists = existsSync) {
+  const d = decide(items, exists)
+  const goal = d.goal || ""
+  if (d.action === "pass") {
+    if (d.id !== st.lastPassId && d.sig && d.sig === st.lastPassSig)
+      return { action: "nudge", id: d.id, reason: "duplicate VAR-LEDGER — produce a fresh ledger for your latest response", delivery: deliveryFor(st), sig: d.sig, goal }
+    return { action: "pass", id: d.id, reason: d.reason, sig: d.sig, goal, ts: d.ts || 0 }
+  }
+  if (d.action !== "nudge") return { action: d.action, reason: d.reason, goal }
+  // nudge: dedup same message within cadence; back off but never go silent
+  const cadence = st.nudges >= BACKOFF_AFTER ? BACKOFF_MS : RENUDGE_MS
+  if (st.lastBadId === d.id && now - st.lastNudgeTs < cadence) return { action: "hold", id: d.id, reason: "cooldown", goal }
+  if (now - st.lastNudgeTs < cadence) return { action: "hold", id: d.id, reason: "cadence", goal }
+  return { action: "nudge", id: d.id, reason: d.reason, delivery: deliveryFor(st), sig: "", goal }
+}
+function deliveryFor(st) { return (st.nudges || 0) >= STEER_AFTER ? "steer" : "queue" }
+
+function latestId(items) { return (items && items.length) ? (items[items.length - 1].id || "") : "" }
+// Early-skip only when nothing is new AND the session is not in an unresolved-nudge state.
+function shouldEarlySkip(st, lid) { return !!lid && lid === st.lastSeenId && !st.pending }
+
+// Per-REQUEST layer: audit the archlog.py JSONL ({ts,method,url,status,arch}). Pure.
+// Fails if, since the last answer, the agent made target requests but NONE referenced a real archive file.
+function checkRequestLog(entries, sinceMs, exists = existsSync) {
+  const win = (entries || []).filter(e => e && typeof e.ts === "number" && e.ts * 1000 >= sinceMs - 1000)
+  const total = win.length
+  if (total === 0) return { ok: true, total: 0, referenced: 0, reason: "no new target requests" }
+  let referenced = 0
+  for (const e of win) { if (e.arch) { const full = resolveArchivePath(String(e.arch)); if (full.length > 40 && exists(full)) referenced++ } }
+  if (referenced === 0) return { ok: false, total, referenced, reason: total + " server requests since your last answer referenced ZERO archive file — call archlog.note(<real archive file>) before each request" }
+  return { ok: true, total, referenced, reason: "referenced " + referenced + "/" + total }
+}
+
+export const _test = { textOf, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog }
+
+// ── runtime glue ─────────────────────────────────────────────────────────────
+
+function loadState() { try { return JSON.parse(readFileSync(STATE_FILE, "utf8")) } catch { return {} } }
+function saveState(s) { try { const t = STATE_FILE + ".tmp"; writeFileSync(t, JSON.stringify(s)); renameSync(t, STATE_FILE) } catch {} }
+function messagesOf(r) { if (!r) return []; if (Array.isArray(r)) return r; for (const k of ["data", "messages", "context"]) if (Array.isArray(r[k])) return r[k]; return [] }
+function contextReader(ctx) {
+  if (ctx?.session?.context) return (sid) => ctx.session.context({ sessionID: sid })
+  if (ctx?.client?.session?.context) return (sid) => ctx.client.session.context({ sessionID: sid })
+  return null
+}
+function promptSender(ctx) {
+  if (ctx?.session?.prompt) return (sid, text, delivery) => ctx.session.prompt({ sessionID: sid, text, delivery })
+  if (ctx?.client?.session?.prompt) return (sid, text, delivery) => ctx.client.session.prompt({ sessionID: sid, text, delivery })
+  return null
+}
+// List session ids so the gate works for ANY session with a GOAL, not a hardcoded seed.
+function sessionLister(ctx) {
+  const s = ctx?.session || ctx?.client?.session
+  if (s?.list) return async () => { const r = await s.list(); const a = Array.isArray(r) ? r : (r?.data || []); return a.map(x => x?.id || x?.sessionID).filter(Boolean) }
+  return null
+}
+const NUDGE_TEXT = (fail, goal) =>
+  "❌ SUBAGENT-GOAL-GATE rejected your last turn: " + fail + "\n" +
+  (goal ? "YOUR GOAL: " + goal + "\n" : "") +
+  "Do NOT stop. For your last server response, append a VAR-LEDGER table row per controllable variable — each with the EXACT archive file you opened " +
+  "under C:\\bug bounty\\security-archive-complete-2026-12-20\\repo-extracts\\... (a real path), the grep/read result, the payload you fired, and the diff vs baseline. " +
+  "Never close by claiming 'nothing found' without first opening the class decision-map and README. " +
+  "Continue your GOAL; stop only when truly done, then write SUBAGENT-DONE and the proof."
+
+export default {
+  id: "subagent-goal-gate",
+  async setup(ctx) {
+    const G = globalThis
+    if (G.__subagentGoalGate?.dispose) { try { G.__subagentGoalGate.dispose() } catch {} }
+    const handle = { timer: null, disposed: false, dispose() { if (this.timer) { clearInterval(this.timer); this.timer = null } this.disposed = true } }
+    G.__subagentGoalGate = handle
+
+    const children = new Set()
+    const persisted = loadState()
+    const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
+
+    log("SETUP v10 keys=" + Object.keys(ctx || {}).join(","))
+    // Optional back-compat seed; real discovery is via sessionLister + GOAL marker each poll.
+    // logfileOf: map a session to its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
+    const logfileOf = {}
+    try {
+      const j = JSON.parse(readFileSync(V32 + "\\v5_agents.json", "utf8"))
+      for (const k of Object.keys(j)) {
+        const sid = j[k]?.session
+        if (sid) { children.add(sid); slot(sid); logfileOf[sid] = (j[k]?.dir || (V32 + "\\" + k)) + "\\http-archive-log.jsonl" }
+      }
+      log("seeded children=" + children.size)
+    } catch (e) { log("seed-note (discovery is dynamic via GOAL)", String(e?.message || e).slice(0, 80)) }
+    function readReqLog(sid) {
+      const f = logfileOf[sid]; if (!f || !existsSync(f)) return null
+      try { return readFileSync(f, "utf8").split(/\r?\n/).filter(Boolean).slice(-400).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) } catch { return null }
+    }
+    // prune stale persisted entries
+    const cut = Date.now() - STATE_TTL_MS
+    for (const sid of Object.keys(persisted)) if (!children.has(sid) && (persisted[sid].touched || 0) < cut) delete persisted[sid]
+
+    let lastInactiveLog = 0
+    let polling = false
+    async function pollOnce() {
+      if (polling) return                     // re-entrancy guard: interval + session.idle must not overlap (no double-nudge)
+      polling = true
+      try { await pollBody() } finally { polling = false }
+    }
+    async function pollBody() {
+      const rc = contextReader(ctx), sp = promptSender(ctx), ls = sessionLister(ctx)
+      if (!rc || !sp) { const t = Date.now(); if (t - lastInactiveLog > INACTIVE_LOG_MS) { lastInactiveLog = t; log("GATE-INACTIVE (no session api) — not gating; keys=" + Object.keys(ctx || {}).join(",")) } return }
+      if (!enabled()) return
+      // dynamic discovery: add every live session; ungoverned ones (no GOAL) self-skip in decide()
+      if (ls) { try { for (const sid of await ls()) { children.add(sid); slot(sid) } } catch (e) { log("list-err", String(e?.message || e).slice(0, 100)) } }
+      let dirty = false
+      for (const sid of children) {
+        try {
+          let items
+          try { items = messagesOf(await rc(sid)) } catch (e) { log("ctx-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)); continue }
+          if (!items.length) continue
+          const st = slot(sid); st.touched = Date.now()
+          const lid = latestId(items)
+          if (shouldEarlySkip(st, lid)) continue
+          st.lastSeenId = lid; dirty = true
+          let p = plan(items, st, Date.now(), existsSync)
+          // Per-request layer: if the agent wired archlog.py, the message-level pass must also be backed
+          // by at least one archive-referenced target request since the previous answer.
+          if (p.action === "pass") {
+            const entries = readReqLog(sid)
+            if (entries) {
+              const rl = checkRequestLog(entries, st.lastPassTs || 0, existsSync)
+              if (!rl.ok) { p = { action: "nudge", id: p.id, reason: rl.reason, delivery: deliveryFor(st), sig: "", goal: p.goal } }
+              else log("reqlog-ok", String(sid).slice(0, 14), rl.reason)
+            }
+          }
+          if (p.action === "pass") { st.pending = false; if (st.lastPassId !== p.id) { st.lastPassId = p.id; st.lastPassSig = p.sig; st.lastPassTs = p.ts || Date.now(); st.nudges = 0; log("poll-pass", String(sid).slice(0, 14), "msg", String(p.id).slice(-6), p.reason) } continue }
+          if (p.action === "hold" || p.action === "skip") { continue }
+          if (p.action === "nudge") {
+            st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
+            const r = await sendWithFallback(sp, sid, NUDGE_TEXT(p.reason, p.goal), p.delivery || "queue")
+            log("POLL-NUDGE", String(sid).slice(0, 14), "n", st.nudges, "via", r.via, "fail=" + p.reason, "sent=" + r.sent, r.err || "")
+          }
+        } catch (e) { log("poll-item-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 120)) }
+      }
+      if (dirty) saveState(persisted)
+    }
+
+    if (ctx?.event?.subscribe) {
+      try {
+        const sub = ctx.event.subscribe({ types: ["session.created", "session.idle", "session.error", "session.deleted"] })
+        const stream = (sub && typeof sub[Symbol.asyncIterator] === "function") ? sub : await sub
+        ;(async () => {
+          try {
+            for await (const raw of stream) {
+              const ev = raw?.event ? raw.event : raw
+              const type = ev?.type || raw?.type || "?"
+              const props = ev?.properties || ev?.payload || ev?.data || raw?.properties || {}
+              if (type === "session.created") { const info = props.info || {}; if (info.parentID && info.id) { children.add(info.id); slot(info.id) } }
+              else if (type === "session.deleted") { const id = props.info?.id || props.sessionID; if (id) children.delete(id) }
+              else if (type === "session.idle") { const sid = props.sessionID || ev?.sessionID; if (sid && children.has(sid)) setTimeout(() => { void pollOnce().catch(() => {}) }, 500) }
+            }
+          } catch (e) { log("stream-err", String(e?.message || e).slice(0, 200)) }
+        })()
+      } catch (e) { log("event-subscribe-err (polling continues): " + String(e?.message || e).slice(0, 200)) }
+    } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
+
+    handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
+    log("polling started v10 ms=" + POLL_MS)
+    return () => { handle.dispose(); log("disposed") }
+  },
+}
