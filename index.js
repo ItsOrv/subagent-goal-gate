@@ -49,6 +49,12 @@ function resolveArchivePath(x) {
 }
 const PATH_RE = /(?:[A-Za-z]:\\[^|\r\n`]*?security-archive-complete-2026-12-20\\[^|\r\n`]+|security-archive-complete-2026-12-20[\\/][^|\r\n`]+|(?:repo-extracts|assets|pages)[\\/][^|\r\n`]+)/g
 const HEADER_FIRST = new Set(["variable", "var", "متغیر", ""])
+// Observation channel where the proof/signal was seen. Blind/OOB bugs (SSRF, stored/blind XSS,
+// blind RCE/deserialization) show NOTHING in the direct response, so the ledger must declare the
+// channel. Accept any of: direct response diff, out-of-band callback, a secondary sink, or timing.
+// "pending" is allowed while a blind payload is planted but not yet observed (not a free pass — the
+// row still needs a real archive path and the agent must keep polling).
+const OBS_RE = /\b(response|reflect(ed|ion)?|status|body|error|oob|out[- ]?of[- ]?band|callback|webhook|dns|interact(sh)?|collaborator|canary|sink|stored|second[- ]?order|log(s|-viewer)?|email|timing|time[- ]?based|sleep|delay|blind|pending)\b/i
 
 function djb2(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(36) }
 
@@ -62,7 +68,7 @@ function djb2(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5
 // (payload/diff/counters) are excluded, so a trivial one-char tweak cannot fake novelty.
 function parseLedger(text, exists = existsSync) {
   const vars = new Set()
-  let dataRows = 0
+  let dataRows = 0, rowsWithObs = 0
   for (const ln of text.split(/\r?\n/)) {
     if ((ln.match(/\|/g) || []).length < 2) continue
     let cells = ln.split("|").map(c => c.trim())
@@ -74,6 +80,7 @@ function parseLedger(text, exists = existsSync) {
     if (HEADER_FIRST.has(first)) continue                               // header / empty first cell
     dataRows++
     vars.add(first.replace(/\s+/g, " "))
+    if (OBS_RE.test(cells.join(" | ")))   rowsWithObs++                 // row declares an observation channel
   }
   const realPaths = new Set()
   let m
@@ -84,15 +91,20 @@ function parseLedger(text, exists = existsSync) {
   }
   const ok = dataRows >= 1 && realPaths.size >= 1
   const sig = ok ? djb2([...vars].sort().join("|") + "##" + [...realPaths].sort().join("|")) : ""
-  return { dataRows, realPaths: realPaths.size, sig, ok }
+  return { dataRows, rowsWithObs, realPaths: realPaths.size, sig, ok }
 }
 
 function checkContract(text, exists = existsSync) {
   if (!/VAR-LEDGER/i.test(text)) return { ok: false, reason: "missing VAR-LEDGER block", realRows: 0, sig: "" }
   const r = parseLedger(text, exists)
-  if (r.ok) return { ok: true, reason: "ok rows=" + r.dataRows + " paths=" + r.realPaths, realRows: r.dataRows, sig: r.sig }
   if (!r.dataRows) return { ok: false, reason: "VAR-LEDGER present but no data rows (need variable|class|…)", realRows: 0, sig: "" }
-  return { ok: false, reason: "no real on-disk archive path in the answer", realRows: r.dataRows, sig: "" }
+  if (r.realPaths < 1) return { ok: false, reason: "no real on-disk archive path in the answer", realRows: r.dataRows, sig: "" }
+  // Flexibility fix: every data row must declare WHERE the signal was/will be observed
+  // (response | oob/callback | secondary sink | timing | pending) — so blind/OOB bugs aren't
+  // silently closed just because the direct response didn't change.
+  if (r.rowsWithObs < r.dataRows)
+    return { ok: false, reason: "every VAR-LEDGER row must state the observation channel (response / OOB-callback / secondary-sink / timing / pending) — direct-response-only is not enough for blind SSRF/XSS/RCE", realRows: r.dataRows, sig: "" }
+  return { ok: true, reason: "ok rows=" + r.dataRows + " paths=" + r.realPaths + " obs=" + r.rowsWithObs, realRows: r.dataRows, sig: r.sig }
 }
 
 // Per-session GOAL: the user types `GOAL: <text>` as a message in that subagent's session.
@@ -216,7 +228,9 @@ const NUDGE_TEXT = (fail, goal) =>
   "❌ SUBAGENT-GOAL-GATE rejected your last turn: " + fail + "\n" +
   (goal ? "YOUR GOAL: " + goal + "\n" : "") +
   "Do NOT stop. For your last server response, append a VAR-LEDGER table row per controllable variable — each with the EXACT archive file you opened " +
-  "under C:\\bug bounty\\security-archive-complete-2026-12-20\\repo-extracts\\... (a real path), the grep/read result, the payload you fired, and the diff vs baseline. " +
+  "under the archive repo-extracts\\... (a real path), the grep/read result, the payload you fired, and — critically — the OBSERVATION CHANNEL where the signal was seen " +
+  "(response diff / OOB callback (webhook,DNS,interactsh) / secondary sink (stored,log,email) / timing / pending if a blind payload is planted but not yet observed). " +
+  "A missing-change direct response is NOT proof of absence for blind SSRF/XSS/RCE. " +
   "Never close by claiming 'nothing found' without first opening the class decision-map and README. " +
   "Continue your GOAL; stop only when truly done, then write SUBAGENT-DONE and the proof."
 
@@ -232,7 +246,7 @@ export default {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v10 keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v11 keys=" + Object.keys(ctx || {}).join(","))
     // Optional back-compat seed; real discovery is via sessionLister + GOAL marker each poll.
     // logfileOf: map a session to its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
@@ -318,7 +332,7 @@ export default {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v10 ms=" + POLL_MS)
+    log("polling started v11 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
   },
 }

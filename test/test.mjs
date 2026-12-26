@@ -8,14 +8,15 @@ const existsLoose = (p) => /security-archive-complete-2026-12-20/.test(p)
 const existsReal = (p) => /README\.md|decision-map\.md/i.test(p)
 const freshSt = () => ({ lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false })
 const GOAL = { type: "user", id: "g", text: "GOAL: hunt RCE on the target" }
-const good = "VAR-LEDGER\n| username | XSS | repo-extracts/PayloadsAllTheThings/XSS Injection/README.md | hit | <img> | 200 |"
+// valid row now must also declare an observation channel (here: "response" / "200")
+const good = "VAR-LEDGER\n| username | XSS | repo-extracts/PayloadsAllTheThings/XSS Injection/README.md | hit | <img> | reflected in response, 200 |"
 const ansGood = { type: "assistant", id: "a", finish: "stop", content: [{ type: "text", text: good }] }
 
 console.log("# contract")
 ok(checkContract(good, existsLoose).ok, "valid ledger → ok")
 ok(!checkContract(good, () => false).ok, "path not on disk → reject")
 ok(!checkContract("VAR-LEDGER\nprose only", existsLoose).ok, "word only, no row → reject")
-ok(checkContract("VAR-LEDGER\n| u | XSS | see note | g | p | d |\nnote: repo-extracts/payloads/owasp/x.md", existsLoose).ok, "path in evidence line (not in row) → ok")
+ok(checkContract("VAR-LEDGER\n| u | XSS | see note | g | p | reflected in response |\nnote: repo-extracts/payloads/owasp/x.md", existsLoose).ok, "path in evidence line (not in row) → ok")
 
 console.log("# goal governance")
 ok(getGoal([GOAL]) === "hunt RCE on the target", "getGoal extracts text")
@@ -26,8 +27,20 @@ console.log("# anti-laziness")
 ok(isGiveup("no suitable payload found in the archive"), "give-up phrase")
 const lazy = { type: "assistant", id: "b", finish: "stop", content: [{ type: "text", text: "VAR-LEDGER\n| u | XSS | n | g | p | d |\nnothing relevant found" }] }
 ok(decide([GOAL, lazy], existsLoose).action === "nudge", "give-up w/o decision-map evidence → nudge")
-const diligent = { type: "assistant", id: "c", finish: "stop", content: [{ type: "text", text: "VAR-LEDGER\n| u | XSS | repo-extracts/playbooks/xss-decision-map.md | read | all | none | n/a |\nchecked decision-map, no sink" }] }
+const diligent = { type: "assistant", id: "c", finish: "stop", content: [{ type: "text", text: "VAR-LEDGER\n| u | XSS | repo-extracts/playbooks/xss-decision-map.md | read all, no reflection in response | none | n/a |\nchecked decision-map" }] }
 ok(decide([GOAL, diligent], existsReal).action === "pass", "give-up WITH decision-map evidence → accepted")
+
+console.log("# observation-channel flexibility (blind/OOB)")
+const respOnly = "VAR-LEDGER\n| host | SSRF | repo-extracts/PayloadsAllTheThings/Server Side Request Forgery/README.md | tried | http://x | nochange |"
+ok(!checkContract(respOnly, existsLoose).ok, "row with NO observation channel → reject (blind bug would be missed)")
+const oob = "VAR-LEDGER\n| host | SSRF | repo-extracts/PayloadsAllTheThings/Server Side Request Forgery/README.md | tried | http://oob | OOB callback hit on webhook |"
+ok(checkContract(oob, existsLoose).ok, "row citing OOB callback → accepted")
+const pending = "VAR-LEDGER\n| comment | stored-XSS | repo-extracts/PayloadsAllTheThings/XSS Injection/README.md | planted | <svg> | pending, polling log-viewer |"
+ok(checkContract(pending, existsLoose).ok, "blind payload planted, channel=pending → accepted (still polling)")
+const timing = "VAR-LEDGER\n| id | SQLi | repo-extracts/PayloadsAllTheThings/SQL Injection/README.md | sleep | ' OR SLEEP(5) | timing: 5s delay |"
+ok(checkContract(timing, existsLoose).ok, "timing-based signal → accepted")
+const mixedOneMissing = oob + "\n| id2 | SQLi | repo-extracts/PayloadsAllTheThings/SQL Injection/README.md | x | y | z |"
+ok(!checkContract(mixedOneMissing, existsLoose).ok, "if ANY row lacks a channel → reject (per-row enforcement)")
 
 console.log("# novelty / timing / delivery / early-skip")
 const sig = parseLedger(good, existsLoose).sig

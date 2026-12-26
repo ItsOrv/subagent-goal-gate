@@ -7,6 +7,7 @@ For every session that has a `GOAL:` set, the gate:
 
 - requires each finished answer to carry a **fresh `VAR-LEDGER`** table whose rows cite **real,
   on-disk archive files** (stale/duplicate ledgers are rejected);
+- requires every ledger row to **declare the observation channel** where the signal was (or will be) seen — direct response / OOB callback / secondary sink / timing / `pending` — so **blind SSRF, stored/blind XSS, and blind RCE** are not silently closed just because the direct response didn't change;
 - **rejects lazy "nothing found" closes** unless the answer proves a deep search (a decision-map,
   a category `README.md`, or a hacktricks page actually opened);
 - re-nudges an unresolved/idle session (escalating `queue` → `steer`), never going fully silent,
