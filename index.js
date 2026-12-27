@@ -14,7 +14,11 @@ const EX = (p) => { try { return existsSync(fsp(p)) } catch { return false } }
 //   SUBAGENT_GATE_ARCHIVE: archive root the ledger paths must resolve under
 const E = (typeof process !== "undefined" && process.env) ? process.env : {}
 const ROOT = E.SUBAGENT_GATE_ROOT || "C:\\bug bounty"
-const V32 = E.SUBAGENT_GATE_V32 || (ROOT + "\\research\\v32")
+// Control dir (log/state/targets/enabled/review-model) lives OUTSIDE the working/target folder by
+// default, under the user's home, so a governed sub-agent working in ROOT cannot read the plugin's
+// own files and learn how to game the gate. Override with SUBAGENT_GATE_V32 if needed.
+const HOME = E.SUBAGENT_GATE_HOME || E.USERPROFILE || E.HOME || E.HOMEPATH || ROOT
+const V32 = E.SUBAGENT_GATE_V32 || (HOME + "\\.subagent-gate")
 const LOG = V32 + "\\plugin-gate.log"
 const ENABLE = V32 + "\\plugin-gate.enabled"
 const TARGETS_FILE = V32 + "\\plugin-gate.targets"   // newline/space/comma list of PARENT session ids to govern
@@ -569,7 +573,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v20 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v21 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -736,6 +740,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v20 ms=" + POLL_MS)
+    log("polling started v21 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
