@@ -347,11 +347,13 @@ function reviewer(ctx) {
   }
 }
 function withTimeout(p, ms) { return Promise.race([p, new Promise((res) => setTimeout(() => res(null), ms))]) }
-// Sanitize the model's critique into a single deliverable nudge; fall back to the static template.
+// Sanitize the model's critique into a deliverable nudge. Returns {text, usedLlm}: usedLlm is
+// false when the critique was empty/too short and we fell back to the static template — so the
+// caller logs the TRUTH (never "src llm" for a message the model didn't actually write).
 function reviewMessage(raw, fail, goal) {
   const t = String(raw || "").replace(/```[\s\S]*?```/g, " ").replace(/\s+\n/g, "\n").trim()
-  if (!t || t.length < 20) return NUDGE_TEXT(fail, goal)
-  return "❌ SUBAGENT-GOAL-GATE rejected your last turn.\n" + (goal ? "YOUR GOAL: " + goal + "\n" : "") + t.slice(0, 1400)
+  if (!t || t.length < 20) return { text: NUDGE_TEXT(fail, goal), usedLlm: false }
+  return { text: "❌ SUBAGENT-GOAL-GATE rejected your last turn.\n" + (goal ? "YOUR GOAL: " + goal + "\n" : "") + t.slice(0, 1400), usedLlm: true }
 }
 
 // ── server() entry (opencode 1.x: default export { server }) ────────────────
@@ -496,7 +498,7 @@ async function startGate(ctx) {
             if (rm && rv) {
               try {
                 const critique = await withTimeout(rv(rm, buildReviewPrompt(p.goal, p.answer, p.reason)), REVIEW_TIMEOUT_MS)
-                if (critique) { msg = reviewMessage(critique, p.reason, p.goal); via2 = "llm" }
+                if (critique) { const rm2 = reviewMessage(critique, p.reason, p.goal); msg = rm2.text; via2 = rm2.usedLlm ? "llm" : "static(llm-too-short)" }
                 else via2 = "static(llm-empty)"
               } catch (e) { via2 = "static(llm-err)"; log("review-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 80)) }
             }

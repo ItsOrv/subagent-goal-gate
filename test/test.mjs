@@ -94,10 +94,13 @@ ok(/hunt RCE/.test(rp) && /missing VAR-LEDGER block/.test(rp) && /no table/.test
 ok(/VAR-LEDGER/.test(rp) && /observation channel|OBSERVATION CHANNEL/i.test(rp), "review prompt states the contract it must restore")
 ok(buildReviewPrompt("g", "", "f").includes("no finished answer"), "empty answer handled")
 // reviewMessage: good critique is wrapped; junk/empty falls back to the static template
-ok(reviewMessage("You never opened the lfi decision-map; open playbooks/lfi-decision-map.md and prove via OOB.", "f", "g").includes("lfi-decision-map"), "valid critique passed through")
-ok(reviewMessage("", "missing VAR-LEDGER block", "GG").includes("append a VAR-LEDGER table row per controllable variable"), "empty critique → static fallback")
-ok(reviewMessage("short", "missing VAR-LEDGER block", "GG").includes("append a VAR-LEDGER table row per controllable variable"), "too-short critique → static fallback")
-ok(reviewMessage("x".repeat(40), "f", "G").startsWith("❌ SUBAGENT-GOAL-GATE"), "critique gets the gate header + goal line")
+ok(reviewMessage("You never opened the lfi decision-map; open playbooks/lfi-decision-map.md and prove via OOB.", "f", "g").text.includes("lfi-decision-map"), "valid critique passed through")
+ok(reviewMessage("You never opened the lfi decision-map; open playbooks/lfi-decision-map.md and prove via OOB.", "f", "g").usedLlm === true, "valid critique → usedLlm true")
+ok(reviewMessage("", "missing VAR-LEDGER block", "GG").text.includes("append a VAR-LEDGER table row per controllable variable"), "empty critique → static fallback")
+ok(reviewMessage("", "f", "g").usedLlm === false, "empty critique → usedLlm false (truthful log)")
+ok(reviewMessage("short", "missing VAR-LEDGER block", "GG").text.includes("append a VAR-LEDGER table row per controllable variable"), "too-short critique → static fallback")
+ok(reviewMessage("short", "f", "g").usedLlm === false, "too-short critique → usedLlm false")
+ok(reviewMessage("x".repeat(40), "f", "G").text.startsWith("❌ SUBAGENT-GOAL-GATE"), "critique gets the gate header + goal line")
 // reviewer adapter: present/absent detection + shape negotiation + graceful failure
 ok(reviewer({}) === null, "no generate api → null (caller uses static)")
 let got = null
