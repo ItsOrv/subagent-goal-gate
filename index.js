@@ -401,7 +401,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -438,6 +438,34 @@ const NUDGE_TEXT = (fail, goal) =>
   "Never close by claiming 'nothing found' without first opening the class decision-map and README. " +
   "Continue your GOAL; stop only when truly done, then write SUBAGENT-DONE and the proof."
 
+// ── anti-habituation decorator ──────────────────────────────────────────────
+// Sending a subagent the SAME bytes repeatedly makes it discount the message (the user observed
+// subagents ignoring a fixed nudge after ~5-6 repeats). So EVERY delivered gate message is made
+// visibly unique and escalating: a rotating header, an escalation clause that grows with the repeat
+// count, and a short unique tag. This holds even when the LLM reviewer is unavailable (static path).
+const NUDGE_HEADERS = [
+  "SUBAGENT-GOAL-GATE", "GATE CHECK", "SUPERVISOR NOTE", "GATE — ACTION REQUIRED",
+  "COMPLIANCE GATE", "GATE REVIEW", "STANDING-GOAL GATE", "GATE ENFORCEMENT",
+]
+function escalationClause(n) {
+  if (n <= 1) return ""
+  if (n <= 3) return "\n(Reminder " + n + ": this is still unresolved — address it before continuing.)"
+  if (n <= 6) return "\n(Repeat " + n + ": you have NOT yet satisfied this. Stop the current line of work and do exactly what is asked now.)"
+  return "\n(Repeat " + n + ": this remains unmet after many turns. Do not keep doing what you were doing — switch to the required action immediately, or state the concrete blocker preventing it.)"
+}
+// n = per-session nudge count (1-based). Decorate without altering the substantive instruction.
+function decorateNudge(text, n, nowMs) {
+  const body = String(text || "")
+  // swap the leading "❌ SUBAGENT-GOAL-GATE" / "⚡ ..." header token for a rotating one (keep the emoji)
+  const hdr = NUDGE_HEADERS[(Math.max(1, n) - 1) % NUDGE_HEADERS.length]
+  let out = body.replace(/^([❌⚡]\s*)SUBAGENT-GOAL-GATE/, "$1" + hdr)
+  out += escalationClause(n)
+  // unique tag so two consecutive messages are never byte-identical (ref id, harmless to the agent)
+  const tag = (djb2(body).slice(0, 4) + (nowMs || Date.now()).toString(36).slice(-4))
+  out += "\n[gate-ref " + n + "-" + tag + "]"
+  return out
+}
+
 // Pure: build the prompt for the LLM reviewer. It writes a SHORT, SPECIFIC critique of THIS turn
 // (not a template), so repeated nudges never read identical. The rule-gate already decided this
 // turn fails (`fail`); the model only explains precisely what is missing and the exact next step.
@@ -459,6 +487,14 @@ function buildReviewPrompt(goal, answer, fail) {
   ].join("\n")
 }
 
+// Which text-generation API this ctx exposes (for a self-diagnosing SETUP log line).
+function reviewerApiName(ctx) {
+  if (typeof ctx?.experimental?.generate?.text === "function") return "experimental.generate.text"
+  if (typeof ctx?.client?.experimental?.generate?.text === "function") return "client.experimental.generate.text"
+  if (typeof ctx?.generate?.text === "function") return "generate.text"
+  if (typeof ctx?.client?.generate?.text === "function") return "client.generate.text"
+  return "none"
+}
 // Adapter: find OpenCode's text-generation API for the reviewer. Returns async (model, prompt)=>string, or null.
 function reviewer(ctx) {
   const gt = ctx?.experimental?.generate?.text || ctx?.client?.experimental?.generate?.text
@@ -573,7 +609,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v21 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v22 entry=" + (ctx && ctx.__server ? "server" : "setup") + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -661,7 +697,8 @@ async function startGate(ctx) {
                       // The model only refines wording; if it's unavailable we use the deterministic directive.
                       let directive = det.directive
                       if (canJudge) { llmCalls++; try { const v = await withTimeout(rv(rm0, buildSignalDirectivePrompt(goal0, ev, det)), REVIEW_TIMEOUT_MS); const jr = parseJudge(v); if (jr.steer && jr.directive) directive = jr.directive } catch {} }
-                      const r = await sendWithFallback(sp, sid, "⚡ SUBAGENT-GOAL-GATE (live · signal:" + det.kind + "): " + directive, "steer")
+                      st.respSteers = (st.respSteers || 0) + 1
+                      const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live · signal:" + det.kind + "): " + directive, st.respSteers, Date.now()), "steer")
                       st.lastRespSteerTs = Date.now(); st.pending = true
                       log("RESP-STEER", String(sid).slice(0, 14), "kind", det.kind, "detail", String(det.detail || "").slice(0, 30), "via", r.via, "sent=" + r.sent)
                       continue
@@ -673,7 +710,8 @@ async function startGate(ctx) {
                       else {
                         const jr = parseJudge(verdict)
                         if (jr.steer) {
-                          const r = await sendWithFallback(sp, sid, "⚡ SUBAGENT-GOAL-GATE (live): " + jr.directive, "steer")
+                          st.respSteers = (st.respSteers || 0) + 1
+                          const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live): " + jr.directive, st.respSteers, Date.now()), "steer")
                           st.lastRespSteerTs = Date.now(); st.pending = true
                           log("RESP-STEER", String(sid).slice(0, 14), "kind", "judge", "via", r.via, "sent=" + r.sent)
                           continue
@@ -713,7 +751,7 @@ async function startGate(ctx) {
                 else via2 = "static(llm-empty)"
               } catch (e) { via2 = "static(llm-err)"; log("review-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 80)) }
             }
-            const r = await sendWithFallback(sp, sid, msg, p.delivery || "queue")
+            const r = await sendWithFallback(sp, sid, decorateNudge(msg, st.nudges, Date.now()), p.delivery || "queue")
             log("POLL-NUDGE", String(sid).slice(0, 14), "n", st.nudges, "via", r.via, "src", via2, "fail=" + p.reason, "sent=" + r.sent, r.err || "")
           }
         } catch (e) { log("poll-item-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 120)) }
@@ -740,6 +778,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v21 ms=" + POLL_MS)
+    log("polling started v22 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

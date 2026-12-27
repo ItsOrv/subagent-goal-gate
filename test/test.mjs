@@ -172,5 +172,19 @@ ok(detectStrongSignal({name:"bash",input:{command:"grep x repo-extracts"},output
 // part-shape tolerance: tool-call type + output under result
 ok(extractToolEvents([{type:"assistant",content:[{type:"tool-call",id:"c9",name:"fetch",state:{status:"completed",input:{url:"http://t"},output:"HTTP/1.1 200"}}]}]).length === 1, "extractToolEvents tolerates tool-call + state.output")
 
+console.log("# v22 anti-habituation decorator + reviewer-api detection")
+const { decorateNudge, escalationClause, reviewerApiName } = _test
+const base = "❌ SUBAGENT-GOAL-GATE rejected your last turn: missing VAR-LEDGER block"
+const d1 = decorateNudge(base, 1, 1000), d2 = decorateNudge(base, 2, 2000), d7 = decorateNudge(base, 7, 3000)
+ok(d1 !== d2 && d2 !== d7 && d1 !== base, "same base text yields DIFFERENT bytes per nudge count (defeats habituation)")
+ok(/\[gate-ref 1-/.test(d1) && /\[gate-ref 2-/.test(d2), "each message carries a unique gate-ref tag")
+ok(d1.startsWith("❌"), "emoji preserved")
+ok(/Reminder 2/.test(d2), "n=2 adds a reminder clause")
+ok(/Repeat 7/.test(d7) && /immediately/.test(d7), "high n escalates wording")
+ok(escalationClause(1) === "", "n=1 has no escalation clause")
+ok(decorateNudge("⚡ SUBAGENT-GOAL-GATE (live): go", 3, 5).startsWith("⚡"), "lightning emoji preserved too")
+ok(reviewerApiName({ experimental:{generate:{text:()=>{}}} }) === "experimental.generate.text", "detects experimental.generate.text")
+ok(reviewerApiName({}) === "none", "reports none when no generation api")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
