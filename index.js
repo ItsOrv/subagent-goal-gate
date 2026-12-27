@@ -383,7 +383,11 @@ function buildFetchCtx(input) {
     experimental: {
       generate: {
         text: async ({ model, prompt }) => {
-          const sid = await reviewerSession(model); if (!sid) return null
+          // reviewer() may hand model as a string ("prov/id") OR an object ({providerID,modelID}); normalize.
+          const mstr = (model && typeof model === "object")
+            ? ((model.providerID || "") + "/" + (model.modelID || model.id || ""))
+            : String(model || "")
+          const sid = await reviewerSession(mstr); if (!sid) return null
           const before = (await GET("/api/session/" + sid + "/context"))?.data?.length || 0
           await POST("/api/session/" + sid + "/prompt", { prompt: { text: prompt }, delivery: "queue" })
           for (let i = 0; i < 28; i++) {
