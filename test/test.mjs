@@ -162,5 +162,15 @@ ok(dsig({command:"curl http://t/"}, "HTTP/1.1 500 Internal Server Error").signal
 ok(/xss-decision-map/.test(dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive), "reflect directive names xss decision-map")
 ok(/ssrf-decision-map/.test(dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive), "internal directive names ssrf decision-map")
 
+console.log("# v20 hardening: goal contamination, archive-read false-signal, burst, part shapes")
+ok(_test.getGoal([{type:"user",id:"g",text:"GOAL: hunt RCE"},{type:"user",id:"n",text:"❌ SUBAGENT-GOAL-GATE rejected your last turn.\nYOUR GOAL: something else\nblah"}]) === "hunt RCE", "getGoal ignores the gate's own injected messages")
+ok(isTargetTool("bash", {command:"grep -r '<script>' 'C:\\\\bug bounty\\\\security-archive-complete-2026-12-20\\\\repo-extracts'"}, "xss.md: <script>alert(1)</script>") === false, "grepping the archive is NOT a target (no false signal)")
+ok(isTargetTool("bash", {command:"curl -s 'http://t/?q=<script>'"}, "HTTP/1.1 200 OK\n<html>..") === true, "a real curl IS a target")
+// a strong signal reading the archive must NOT fire (detect only runs on genuine target responses upstream,
+// but confirm detect itself doesn't crash on archive-ish content)
+ok(detectStrongSignal({name:"bash",input:{command:"grep x repo-extracts"},output:"<script>alert(1)</script>"},"prove XSS").signal === true, "detect is content-based (gating happens via isTargetTool upstream)")
+// part-shape tolerance: tool-call type + output under result
+ok(extractToolEvents([{type:"assistant",content:[{type:"tool-call",id:"c9",name:"fetch",state:{status:"completed",input:{url:"http://t"},output:"HTTP/1.1 200"}}]}]).length === 1, "extractToolEvents tolerates tool-call + state.output")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

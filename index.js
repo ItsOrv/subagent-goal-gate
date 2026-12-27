@@ -138,6 +138,7 @@ function getGoal(items) {
     const m = items[i]
     if (!m || m.type !== "user") continue
     const t = textOf(m)
+    if (/SUBAGENT-GOAL-GATE/.test(t)) continue        // skip the gate's OWN injected nudges/steers (no GOAL contamination)
     const mm = t.match(/GOAL:\s*([\s\S]*?)(?:\n\s*\n|$)/i)
     if (mm && mm[1].trim()) return mm[1].trim()
   }
@@ -254,16 +255,23 @@ function toolTextOf(x) {
   return String(x)
 }
 // Completed tool calls in order: {id, name, input, output}. Pure.
+// Tolerant of part-shape differences across opencode versions (type tool|tool-call|tool-invocation;
+// output under state.content|state.output|output|result). Output is capped so a multi-MB response
+// can't make the per-poll regex scan pathological.
+const TOOL_OUT_SCAN_CAP = 20_000
 function extractToolEvents(items) {
   const out = []
   if (!Array.isArray(items)) return out
   for (const m of items) {
     if (!m || m.type !== "assistant" || !Array.isArray(m.content)) continue
     for (const c of m.content) {
-      if (!c || c.type !== "tool") continue
-      const st = c.state || {}
-      if (st.status !== "completed") continue
-      out.push({ id: c.id || "", name: c.name || "", input: st.input || {}, output: toolTextOf(st.content != null ? st.content : st.output) })
+      if (!c || !/^tool(-call|-invocation)?$/.test(String(c.type || ""))) continue
+      const st = c.state || c
+      const status = st.status || c.status
+      if (status && status !== "completed" && status !== "result" && status !== "success") continue
+      if (!status && st.content == null && st.output == null && c.result == null && c.output == null) continue
+      const raw = st.content != null ? st.content : (st.output != null ? st.output : (c.result != null ? c.result : c.output))
+      out.push({ id: c.id || c.toolCallId || c.callID || "", name: c.name || c.tool || "", input: st.input || c.input || c.args || {}, output: toolTextOf(raw).slice(0, TOOL_OUT_SCAN_CAP) })
     }
   }
   return out
@@ -273,7 +281,12 @@ function extractToolEvents(items) {
 const TARGET_TOOL_RE = /\b(curl|wget|http|https?:\/\/|requests\.|urllib|fetch|axios|nc |ncat|openssl s_client|burp|sqlmap|ffuf|nuclei|interactsh)\b/i
 const TARGET_NAME_RE = /^(bash|shell|fetch|webfetch|http|request|burp|browser|playwright|puppeteer)/i
 function isTargetTool(name, input, output) {
-  const blob = (String(name || "") + " " + JSON.stringify(input || {}) + " " + String(output || "")).slice(0, 4000)
+  const inStr = JSON.stringify(input || {})
+  // NOT a target when the tool is plainly reading the offline archive / a local file (no network).
+  // This stops a `grep <script> repo-extracts/...` from being mistaken for a reflected-XSS response.
+  if (/repo-extracts|security-archive-complete/i.test(inStr) && !/https?:\/\/|\bcurl\b|\bwget\b/i.test(inStr)) return false
+  if (/^\s*(cat|grep|rg|ls|find|head|tail|less|sed|awk|cd|echo)\b/.test(String((input && input.command) || "")) && !/https?:\/\//i.test(inStr)) return false
+  const blob = (String(name || "") + " " + inStr + " " + String(output || "")).slice(0, 4000)
   if (TARGET_NAME_RE.test(String(name || "")) && TARGET_TOOL_RE.test(blob)) return true
   return /HTTP\/\d|\bset-cookie\b|<html|<!doctype|\b\d{3}\s+(OK|Found|Moved|Internal Server Error|Not Found|Forbidden)\b/i.test(String(output || "").slice(0, 4000))
 }
@@ -556,7 +569,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v19 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v20 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -622,18 +635,22 @@ async function startGate(ctx) {
             const goal0 = getGoal(items)
             const evs = extractToolEvents(items)
             if (goal0 && evs.length) {
-              let ev = null
+              // ALL target tool results new since the last judged one (chronological), so a strong
+              // signal buried in a burst of several requests between polls is never skipped.
+              const newTargets = []
               for (let i = evs.length - 1; i >= 0; i--) {
                 const e = evs[i]; if (!e.id) continue
-                if (e.id === st.lastJudgedToolId) break             // reached already-judged; stop
-                if (isTargetTool(e.name, e.input, e.output)) { ev = e; break }
+                if (e.id === st.lastJudgedToolId) break
+                if (isTargetTool(e.name, e.input, e.output)) newTargets.unshift(e)
               }
-              if (ev && ev.id !== st.lastJudgedToolId) {
-                // Deterministic first — a blatant signal is caught with NO dependence on the model.
-                const det = detectStrongSignal(ev, goal0)
+              if (newTargets.length) {
+                const newestId = newTargets[newTargets.length - 1].id
+                // Deterministic scan over EVERY new target (free, no model) — pick the first with a signal.
+                let ev = newTargets[newTargets.length - 1], det = { signal: false }
+                for (const e of newTargets) { const d = detectStrongSignal(e, goal0); if (d.signal) { ev = e; det = d; break } }
                 const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL)
                 if (det.signal || canJudge) {
-                  st.lastJudgedToolId = ev.id; dirty = true
+                  st.lastJudgedToolId = newestId; dirty = true   // whole batch marked seen
                   if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
                     if (det.signal) {
                       // HARD override: pursue a confirmed signal no matter what the model thinks.
@@ -719,6 +736,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v19 ms=" + POLL_MS)
+    log("polling started v20 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
