@@ -426,7 +426,13 @@ function reviewMessage(raw, fail, goal) {
 function buildFetchCtx(input) {
   const base = String(input?.serverUrl || "http://127.0.0.1:4096").replace(/\/+$/, "")
   const dir = input?.directory ? ("?directory=" + encodeURIComponent(input.directory)) : ""
-  const J = async (url, opt) => { const r = await fetch(url, opt); const t = await r.text(); let j = null; try { j = t ? JSON.parse(t) : null } catch {} if (!r.ok) throw new Error("HTTP " + r.status + " " + t.slice(0, 120)); return j }
+  // Every HTTP call is time-bounded with AbortController — a hung request must NEVER freeze the
+  // poll loop forever (that is how a long-running gate silently dies). 30s is well above normal.
+  const J = async (url, opt) => {
+    const ac = new AbortController(); const to = setTimeout(() => ac.abort(), 30_000)
+    try { const r = await fetch(url, { ...(opt || {}), signal: ac.signal }); const t = await r.text(); let j = null; try { j = t ? JSON.parse(t) : null } catch {} if (!r.ok) throw new Error("HTTP " + r.status + " " + t.slice(0, 120)); return j }
+    finally { clearTimeout(to) }
+  }
   const GET = (p) => J(base + p + dir)
   const POST = (p, body) => J(base + p + dir, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) })
   // reviewer scratch session (one, reused) created lazily with the requested model
@@ -493,7 +499,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v17 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v18 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -511,10 +517,20 @@ async function startGate(ctx) {
 
     let lastInactiveLog = 0
     let polling = false
+    let pollStartedAt = 0
+    // WATCHDOG: the single-flight guard must never latch forever. If a poll somehow outruns the
+    // budget (a wedged await), the next tick force-releases the guard so the heartbeat survives —
+    // this is what keeps the gate alive for a 10-hour run instead of silently dying after ~20 min.
+    const MAX_POLL_MS = 5 * 60_000
     async function pollOnce() {
-      if (polling) return                     // re-entrancy guard: interval + session.idle must not overlap (no double-nudge)
-      polling = true
-      try { await pollBody() } finally { polling = false }
+      if (polling) {
+        if (pollStartedAt && (Date.now() - pollStartedAt) > MAX_POLL_MS) { log("WATCHDOG: poll exceeded " + MAX_POLL_MS + "ms — force-releasing guard"); polling = false }
+        else return                           // a poll is genuinely in progress; skip (no overlap)
+      }
+      polling = true; pollStartedAt = Date.now()
+      try { await Promise.race([pollBody(), new Promise((res) => setTimeout(res, MAX_POLL_MS))]) }
+      catch (e) { log("poll-fatal", String(e?.message || e).slice(0, 120)) }
+      finally { polling = false }
     }
     async function pollBody() {
       const rc = contextReader(ctx), sp = promptSender(ctx), ls = sessionLister(ctx), rv = reviewer(ctx)
@@ -531,12 +547,16 @@ async function startGate(ctx) {
       for (const m of metas) if (m.id) titleById[m.id] = m.title || ""
       const governed = metas.filter(m => governs(m, targets, titleById[m.parentID]))
       let dirty = false
+      // Bound the LLM work per poll so one cycle can't outrun the watchdog budget when many
+      // subagents are governed at once (each LLM call can take up to REVIEW_TIMEOUT_MS). Deferred
+      // work is simply picked up on the next tick — nothing is lost, the loop stays responsive.
+      let llmCalls = 0; const LLM_PER_POLL = 4
       for (const meta of governed) {
         const sid = meta.id
         try {
           let items
-          try { items = messagesOf(await rc(sid)) } catch (e) { log("ctx-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)); continue }
-          if (!items.length) continue
+          try { items = messagesOf(await withTimeout(Promise.resolve(rc(sid)), 35_000)) } catch (e) { log("ctx-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)); continue }
+          if (!items || !items.length) continue
           const st = slot(sid); st.touched = Date.now()
           // ── PER-RESPONSE (real-time) layer ── judge the newest unjudged TARGET tool result
           // mid-turn, so a dropped signal is caught in the moment, not after the whole turn.
@@ -552,9 +572,10 @@ async function startGate(ctx) {
                   if (e.id === st.lastJudgedToolId) break           // reached already-judged; stop
                   if (isTargetTool(e.name, e.input, e.output)) { ev = e; break }
                 }
-                if (ev && ev.id !== st.lastJudgedToolId) {
+                if (ev && ev.id !== st.lastJudgedToolId && llmCalls < LLM_PER_POLL) {
                   st.lastJudgedToolId = ev.id; dirty = true
                   if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
+                    llmCalls++
                     const verdict = await withTimeout(rv(rm0, buildResponseJudgePrompt(goal0, ev)), REVIEW_TIMEOUT_MS)
                     if (verdict == null || !String(verdict).trim()) { log("resp-judge-empty", String(sid).slice(0, 14), "tool", String(ev.name), "(model slow/unavailable — no steer)") }
                     else {
@@ -591,8 +612,9 @@ async function startGate(ctx) {
             st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
             let msg = NUDGE_TEXT(p.reason, p.goal), via2 = "static"
             const rm = reviewModel()
-            if (rm && rv) {
+            if (rm && rv && llmCalls < LLM_PER_POLL) {
               try {
+                llmCalls++
                 const critique = await withTimeout(rv(rm, buildReviewPrompt(p.goal, p.answer, p.reason)), REVIEW_TIMEOUT_MS)
                 if (critique) { const rm2 = reviewMessage(critique, p.reason, p.goal); msg = rm2.text; via2 = rm2.usedLlm ? "llm" : "static(llm-too-short)" }
                 else via2 = "static(llm-empty)"
@@ -625,6 +647,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v17 ms=" + POLL_MS)
+    log("polling started v18 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
