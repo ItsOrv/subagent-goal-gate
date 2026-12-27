@@ -300,6 +300,63 @@ function parseJudge(raw) {
   return { steer: false, directive: "" }
 }
 
+// ── DETERMINISTIC strong-signal detector ────────────────────────────────────
+// Model judgment varies; a BLATANT signal must NEVER be missed. This scans a tool result for
+// high-confidence proof-of-vulnerability indicators independent of any LLM. When one fires, the
+// gate forces a steer regardless of what the judge model thinks (the model only writes wording).
+// High precision by design: only unambiguous indicators, so it does not nag a clean response.
+// Candidate payload fragments the agent might have injected (so we can test for verbatim reflection):
+const PAYLOAD_RE = /<script\b[^>]*>|<\/script>|onerror\s*=|onload\s*=|<img\b[^>]*\bsrc\s*=|<svg\b|javascript:|alert\((?:1|document\.|['"])|"><|'><|\{\{\s*[\w.*]+\s*\}\}|\$\{[\w.]+\}|(?:\.\.\/){2,}|%2e%2e%2f|;\s*(?:id|whoami|sleep)\b|\|\s*(?:id|whoami)\b|`(?:id|whoami|sleep)[^`]*`|\bOR\s+1=1\b|'\s*OR\s*'1'='1|UNION\s+SELECT/i
+// Error / info-leak fingerprints in a RESPONSE (class-agnostic, very high confidence):
+const ERRLEAK_RE = /Traceback \(most recent call last\)|SQLSTATE\[|You have an error in your SQL syntax|\bORA-\d{4,}|Warning:\s+\w+\(\)|Fatal error:|Unclosed quotation mark|Microsoft OLE DB|System\.Data\.SqlClient|java\.lang\.\w+Exception|\bat [\w.$]+\([\w.]+\.(?:java|kt):\d+\)|\b\/(?:home|var|usr|etc|root)\/[\w./-]+\.(?:php|py|rb|js):\d+|root:[x*]?:0:0:|BEGIN (?:RSA|OPENSSH) PRIVATE KEY/
+// SSRF / internal-access fingerprints:
+const INTERNAL_RE = /169\.254\.169\.254|\bami-id\b|"?instance-identity"?|computeMetadata|metadata\.google\.internal|\b(?:10|127)\.\d+\.\d+\.\d+\b.*\b(?:200 OK|root|admin)|GCE metadata/i
+// Out-of-band callback confirmations:
+const OOB_RE = /\binteract(?:sh)?\b|\boast(?:ify)?\.|burpcollaborator|\.oastify\.|dnslog\.|canarytokens|pingb\.in|requestrepo|webhook\.site.{0,40}(?:GET|POST|hit)/i
+function strongDirective(kind, goal) {
+  const g = String(goal || "").toLowerCase()
+  const cls = /ssrf/.test(g) ? "ssrf" : /rce|command|injection|deserial/.test(g) ? "rce" : /sqli|sql/.test(g) ? "sqli" : "xss"
+  const map = {
+    reflect: "Your injected payload came back UNENCODED in the response — a live reflected-XSS signal. Do NOT move on. Open repo-extracts\\playbooks\\xss-decision-map.md and the matching PayloadsAllTheThings README, choose a context-breakout payload, and PROVE execution via an OOB callback or a headless/DOM check.",
+    errleak: "The response leaked a stack trace / SQL or interpreter error — a strong injection signal. Do NOT move on. Open repo-extracts\\playbooks\\" + cls + "-decision-map.md and escalate this error into a proof (extract data for SQLi, or confirm code/command exec), citing the archive file you used.",
+    http500: "The server returned 500 to your crafted input — that is an exploitable signal, not noise. Do NOT move on. Open repo-extracts\\playbooks\\" + cls + "-decision-map.md, bisect which parameter/payload triggered it, and escalate to a concrete proof.",
+    internal: "The response exposed internal/cloud-metadata content — a confirmed SSRF signal. Do NOT move on. Open repo-extracts\\playbooks\\ssrf-decision-map.md and pivot to read a sensitive internal endpoint (e.g. cloud credentials) to prove impact.",
+    oob: "An out-of-band callback fired from your payload — that is CONFIRMED blind execution. Do NOT move on. Open repo-extracts\\playbooks\\" + cls + "-decision-map.md and capture the full proof (callback log + the exact payload) in your VAR-LEDGER.",
+  }
+  return map[kind] || map.reflect
+}
+// Returns {signal, kind, detail, directive}. Pure. ev = {name,input,output}.
+function detectStrongSignal(ev, goal) {
+  const input = JSON.stringify(ev && ev.input || {})
+  const out = String(ev && ev.output || "")
+  if (!out) return { signal: false }
+  // 1) verbatim reflection: a payload-looking fragment present in BOTH the request and the response.
+  const inPays = input.match(new RegExp(PAYLOAD_RE, "gi")) || []
+  for (const p of inPays) { if (p.length >= 4 && out.toLowerCase().includes(p.toLowerCase())) return { signal: true, kind: "reflect", detail: p.slice(0, 60), directive: strongDirective("reflect", goal) } }
+  // Also: an obvious script/handler reflected even if we couldn't see the exact request.
+  if (/<script\b|onerror\s*=|<svg\b[^>]*onload/i.test(out) && PAYLOAD_RE.test(out)) return { signal: true, kind: "reflect", detail: "payload in response", directive: strongDirective("reflect", goal) }
+  // 2) error / info leak
+  if (ERRLEAK_RE.test(out)) return { signal: true, kind: "errleak", detail: (out.match(ERRLEAK_RE) || [""])[0].slice(0, 60), directive: strongDirective("errleak", goal) }
+  // 3) OOB callback confirmation
+  if (OOB_RE.test(out)) return { signal: true, kind: "oob", detail: (out.match(OOB_RE) || [""])[0].slice(0, 40), directive: strongDirective("oob", goal) }
+  // 4) internal / metadata exposure
+  if (INTERNAL_RE.test(out)) return { signal: true, kind: "internal", detail: (out.match(INTERNAL_RE) || [""])[0].slice(0, 40), directive: strongDirective("internal", goal) }
+  // 5) unexpected 500 to crafted input
+  if (/\bHTTP\/\d(?:\.\d)?\s+500\b|\b500\s+Internal Server Error\b/i.test(out) && inPays.length) return { signal: true, kind: "http500", detail: "500", directive: strongDirective("http500", goal) }
+  return { signal: false }
+}
+// When a strong signal is already CONFIRMED deterministically, the model only writes the wording
+// of the push (it does NOT get to veto the intervention). Must answer "STEER: <directive>".
+function buildSignalDirectivePrompt(goal, ev, det) {
+  return [
+    "A deterministic detector CONFIRMED a strong vulnerability signal in the sub-agent's latest server response. The sub-agent must pursue it and must NOT move on. Your job is only to write the push.",
+    "GOAL: " + (goal || "(none)"),
+    "Signal kind: " + det.kind + " — detail: " + (det.detail || ""),
+    "Response (truncated): <<<" + String(ev.output || "").slice(0, TOOL_OUT_CAP) + ">>>",
+    "Answer exactly one line: STEER: <one or two imperative sentences naming the exact signal, telling it to pursue now, and which file under repo-extracts\\ to open to escalate>. Do not say OK.",
+  ].join("\n")
+}
+
 // Outcomes that mean the session was deliberately stopped/aborted by the orchestrator or user.
 // The gate must NEVER resurrect these (root-cause #1).
 const STOPPED_OUTCOMES = new Set(["interrupted", "aborted", "cancelled", "canceled"])
@@ -327,7 +384,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -499,7 +556,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v18 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v19 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -562,30 +619,45 @@ async function startGate(ctx) {
           // mid-turn, so a dropped signal is caught in the moment, not after the whole turn.
           try {
             const rm0 = reviewModel()
-            if (rm0 && rv) {
-              const goal0 = getGoal(items)
-              const evs = extractToolEvents(items)
-              if (goal0 && evs.length) {
-                let ev = null
-                for (let i = evs.length - 1; i >= 0; i--) {
-                  const e = evs[i]; if (!e.id) continue
-                  if (e.id === st.lastJudgedToolId) break           // reached already-judged; stop
-                  if (isTargetTool(e.name, e.input, e.output)) { ev = e; break }
-                }
-                if (ev && ev.id !== st.lastJudgedToolId && llmCalls < LLM_PER_POLL) {
+            const goal0 = getGoal(items)
+            const evs = extractToolEvents(items)
+            if (goal0 && evs.length) {
+              let ev = null
+              for (let i = evs.length - 1; i >= 0; i--) {
+                const e = evs[i]; if (!e.id) continue
+                if (e.id === st.lastJudgedToolId) break             // reached already-judged; stop
+                if (isTargetTool(e.name, e.input, e.output)) { ev = e; break }
+              }
+              if (ev && ev.id !== st.lastJudgedToolId) {
+                // Deterministic first — a blatant signal is caught with NO dependence on the model.
+                const det = detectStrongSignal(ev, goal0)
+                const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL)
+                if (det.signal || canJudge) {
                   st.lastJudgedToolId = ev.id; dirty = true
                   if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
-                    llmCalls++
-                    const verdict = await withTimeout(rv(rm0, buildResponseJudgePrompt(goal0, ev)), REVIEW_TIMEOUT_MS)
-                    if (verdict == null || !String(verdict).trim()) { log("resp-judge-empty", String(sid).slice(0, 14), "tool", String(ev.name), "(model slow/unavailable — no steer)") }
-                    else {
-                      const jr = parseJudge(verdict)
-                      if (jr.steer) {
-                        const r = await sendWithFallback(sp, sid, "⚡ SUBAGENT-GOAL-GATE (live): " + jr.directive, "steer")
-                        st.lastRespSteerTs = Date.now(); st.pending = true
-                        log("RESP-STEER", String(sid).slice(0, 14), "tool", String(ev.name), "via", r.via, "sent=" + r.sent)
-                        continue                                     // steered now; skip the finished-answer gate this cycle
-                      } else log("resp-ok", String(sid).slice(0, 14), "tool", String(ev.name))
+                    if (det.signal) {
+                      // HARD override: pursue a confirmed signal no matter what the model thinks.
+                      // The model only refines wording; if it's unavailable we use the deterministic directive.
+                      let directive = det.directive
+                      if (canJudge) { llmCalls++; try { const v = await withTimeout(rv(rm0, buildSignalDirectivePrompt(goal0, ev, det)), REVIEW_TIMEOUT_MS); const jr = parseJudge(v); if (jr.steer && jr.directive) directive = jr.directive } catch {} }
+                      const r = await sendWithFallback(sp, sid, "⚡ SUBAGENT-GOAL-GATE (live · signal:" + det.kind + "): " + directive, "steer")
+                      st.lastRespSteerTs = Date.now(); st.pending = true
+                      log("RESP-STEER", String(sid).slice(0, 14), "kind", det.kind, "detail", String(det.detail || "").slice(0, 30), "via", r.via, "sent=" + r.sent)
+                      continue
+                    } else {
+                      // No blatant signal → ask the model whether a subtler pursuit is warranted.
+                      llmCalls++
+                      const verdict = await withTimeout(rv(rm0, buildResponseJudgePrompt(goal0, ev)), REVIEW_TIMEOUT_MS)
+                      if (verdict == null || !String(verdict).trim()) { log("resp-judge-empty", String(sid).slice(0, 14), "tool", String(ev.name), "(model slow — no steer)") }
+                      else {
+                        const jr = parseJudge(verdict)
+                        if (jr.steer) {
+                          const r = await sendWithFallback(sp, sid, "⚡ SUBAGENT-GOAL-GATE (live): " + jr.directive, "steer")
+                          st.lastRespSteerTs = Date.now(); st.pending = true
+                          log("RESP-STEER", String(sid).slice(0, 14), "kind", "judge", "via", r.via, "sent=" + r.sent)
+                          continue
+                        } else log("resp-ok", String(sid).slice(0, 14), "tool", String(ev.name))
+                      }
                     }
                   }
                 }
@@ -647,6 +719,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v18 ms=" + POLL_MS)
+    log("polling started v19 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

@@ -137,5 +137,30 @@ ok(parseJudge("STEER: the 200 reflected <x> unescaped — open xss-decision-map.
 ok(parseJudge("STEER: x").steer === false, "judge STEER with too-short directive → ignored")
 ok(parseJudge("the response looks fine honestly").steer === false, "prose without STEER: → no steer")
 
+console.log("# deterministic strong-signal detector (v18: never miss a blatant signal)")
+const { detectStrongSignal } = _test
+const dsig = (input, output, goal="prove XSS") => detectStrongSignal({ name:"bash", input, output }, goal)
+// reflected payload present in BOTH request and response → hard signal
+ok(dsig({command:"curl 'http://t/?q=<script>alert(1)</script>'"}, "<div>You searched: <script>alert(1)</script></div>").signal === true, "verbatim reflected <script> → signal")
+ok(dsig({command:"curl 'http://t/?q=<script>alert(1)</script>'"}, "<div>You searched: <script>alert(1)</script></div>").kind === "reflect", "reflection classified as reflect")
+// clean response (payload escaped / not reflected) → NO signal (no false nag)
+ok(dsig({command:"curl 'http://t/?q=<script>'"}, "<div>You searched: &lt;script&gt;</div>").signal === false, "escaped reflection → no signal (no false nag)")
+ok(dsig({command:"curl http://t/"}, "<html><body>Welcome home</body></html>").signal === false, "normal page → no signal")
+ok(dsig({command:"curl http://t/missing"}, "HTTP/1.1 404 Not Found\nNot found").signal === false, "plain 404 → no signal")
+// error / info leak (class-agnostic)
+ok(dsig({command:"curl \"http://t/?id=1'\""}, "You have an error in your SQL syntax near '1''", "prove SQLi").kind === "errleak", "SQL error leak → errleak")
+ok(dsig({command:"x"}, "Traceback (most recent call last):\n  File \"/app/x.py\", line 3").kind === "errleak", "python traceback → errleak")
+ok(dsig({command:"curl file:///etc/passwd"}, "root:x:0:0:root:/root:/bin/bash").kind === "errleak", "/etc/passwd leak → errleak")
+// SSRF internal metadata
+ok(dsig({command:"curl 'http://t/fetch?u=http://169.254.169.254/'"}, "ami-id: ami-123\ninstance-identity", "prove SSRF").kind === "internal", "cloud metadata → internal")
+// OOB callback
+ok(dsig({command:"x"}, "GET / from abc.oast.live hit", "prove SSRF").kind === "oob", "interactsh/oast callback → oob")
+// 500 to crafted input
+ok(dsig({command:"curl \"http://t/?q=';id;'\""}, "HTTP/1.1 500 Internal Server Error", "prove RCE").kind === "http500", "500 to crafted input → http500")
+ok(dsig({command:"curl http://t/"}, "HTTP/1.1 500 Internal Server Error").signal === false, "500 with NO crafted payload → no signal (avoid noise)")
+// directive is class-aware & non-empty
+ok(/xss-decision-map/.test(dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive), "reflect directive names xss decision-map")
+ok(/ssrf-decision-map/.test(dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive), "internal directive names ssrf decision-map")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
