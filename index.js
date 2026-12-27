@@ -9,6 +9,7 @@ const ROOT = E.SUBAGENT_GATE_ROOT || "C:\\bug bounty"
 const V32 = E.SUBAGENT_GATE_V32 || (ROOT + "\\research\\v32")
 const LOG = V32 + "\\plugin-gate.log"
 const ENABLE = V32 + "\\plugin-gate.enabled"
+const TARGETS_FILE = V32 + "\\plugin-gate.targets"   // newline/space/comma list of PARENT session ids to govern
 const STATE_FILE = V32 + "\\plugin-gate-state.json"
 const ARCH_ROOT = E.SUBAGENT_GATE_ARCHIVE || (ROOT + "\\security-archive-complete-2026-12-20")
 const POLL_MS = 20_000
@@ -18,6 +19,13 @@ const BACKOFF_MS = 600_000
 const STEER_AFTER = 2            // after this many ignored nudges, escalate delivery queue -> steer (wake idle)
 const INACTIVE_LOG_MS = 120_000
 const STATE_TTL_MS = 86_400_000  // prune persisted entries untouched for a day
+// Optional LLM reviewer: when set, each nudge is a model-written critique of THIS turn (varied,
+// performance-matched) instead of a static template — kills habituation. The rule-gate still
+// decides pass/fail; the model only writes the message. "providerID/modelID" (e.g. a free
+// OpenCode model). Empty => static template only.
+const REVIEW_MODEL = E.SUBAGENT_GATE_REVIEW_MODEL || ""
+const REVIEW_TIMEOUT_MS = Number(E.SUBAGENT_GATE_REVIEW_TIMEOUT_MS || 25_000)
+const REVIEW_ANSWER_CAP = 6000   // truncate the reviewed answer so the prompt stays small/cheap
 const FINAL_FINISH = new Set(["stop", "end_turn", "length", "content-filter"])
 // "give-up" language a lazy subagent uses to close a turn without really searching the archive.
 const GIVEUP_RE = /\b(no|not|nothing|none|couldn'?t|could not|unable to)\b[^.\n]{0,45}\b(found|find|match|matching|relevant|suitable|applicable|appropriate|exist|exists|available|payload|script|technique|vector|gadget)\b|not (found|present|available) in (the )?(archive|folder|repo-extracts|offline)/i
@@ -123,6 +131,16 @@ function getGoal(items) {
 }
 
 function isGiveup(text) { return GIVEUP_RE.test(text) }
+// A deliberate stop declaration (orchestrator told the subagent to stop; it ended gracefully).
+// Only treat SHORT answers as stops, so a long analysis mentioning "stopped" is not misread.
+const STOP_RE = /\b(STOPPED|SUBAGENT-STOPPED|SUBAGENT-ABORTED|GATE[-\s]?OFF|HALT(ED)?|STANDING\s+DOWN|AWAIT(ING)?\s+(NEW\s+)?(ORDERS|INSTRUCTION))\b/i
+function isStopDeclaration(text) {
+  const t = String(text || "").trim()
+  if (!t) return false
+  if (t.length <= 60 && STOP_RE.test(t)) return true                 // e.g. "STOPPED", "Standing down."
+  const firstLine = t.split(/\r?\n/)[0].trim()
+  return firstLine.length <= 60 && /^(STOPPED|SUBAGENT-STOPPED|HALTED|STANDING DOWN)\b/i.test(firstLine)
+}
 // Did the answer cite a REAL decision-map / category README / hacktricks page (deep search), not a shallow grep?
 function hasStrongEvidence(text, exists = existsSync) {
   let m
@@ -157,14 +175,18 @@ function decide(items, exists = existsSync) {
   if (lastAsst.finish === "tool-calls" && !settled) return { action: "skip", reason: "mid-turn (tool-calls)", goal }
   let ans = null
   for (let i = items.length - 1; i >= 0; i--) { const m = items[i]; if (m && m.type === "assistant" && FINAL_FINISH.has(m.finish)) { ans = m; break } }
-  if (!ans) return { action: "nudge", id: lastAsst.id || "no-answer", reason: "no finished answer with a VAR-LEDGER yet", sig: "", goal }
+  if (!ans) return { action: "nudge", id: lastAsst.id || "no-answer", reason: "no finished answer with a VAR-LEDGER yet", sig: "", goal, answer: textOf(lastAsst) }
   const text = textOf(ans)
+  // Respect a deliberate stop: if the orchestrator stopped this subagent and it ended its turn by
+  // declaring a stop (graceful, so outcome stays "succeeded" and the interrupted-outcome guard misses it),
+  // DO NOT nudge/resurrect it. Matches a short stop declaration, not prose that merely contains the word.
+  if (isStopDeclaration(text)) return { action: "skip", reason: "session stopped by orchestrator (stop declaration)", goal }
   // Anti-laziness: a "nothing found" close is rejected unless it proves a deep search (decision-map / README / hacktricks).
   if (isGiveup(text) && !hasStrongEvidence(text, exists))
-    return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — the offline archive almost certainly has this. Open playbooks/<class>-decision-map.md AND the matching PayloadsAllTheThings/<class>/README.md (and hacktricks/pentesting-web) for THIS variable's class before claiming absence; cite the exact files in the ledger", sig: "", goal }
+    return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — the offline archive almost certainly has this. Open playbooks/<class>-decision-map.md AND the matching PayloadsAllTheThings/<class>/README.md (and hacktricks/pentesting-web) for THIS variable's class before claiming absence; cite the exact files in the ledger", sig: "", goal, answer: text }
   const chk = checkContract(text, exists)
   if (chk.ok) return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
-  return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal }
+  return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal, answer: text }
 }
 
 // Fold timing / novelty / delivery into a final plan for one session. Pure & testable.
@@ -173,7 +195,7 @@ function plan(items, st, now, exists = existsSync) {
   const goal = d.goal || ""
   if (d.action === "pass") {
     if (d.id !== st.lastPassId && d.sig && d.sig === st.lastPassSig)
-      return { action: "nudge", id: d.id, reason: "duplicate VAR-LEDGER — produce a fresh ledger for your latest response", delivery: deliveryFor(st), sig: d.sig, goal }
+      return { action: "nudge", id: d.id, reason: "duplicate VAR-LEDGER — produce a fresh ledger for your latest response", delivery: deliveryFor(st), sig: d.sig, goal, answer: d.answer || "" }
     return { action: "pass", id: d.id, reason: d.reason, sig: d.sig, goal, ts: d.ts || 0 }
   }
   if (d.action !== "nudge") return { action: d.action, reason: d.reason, goal }
@@ -181,7 +203,7 @@ function plan(items, st, now, exists = existsSync) {
   const cadence = st.nudges >= BACKOFF_AFTER ? BACKOFF_MS : RENUDGE_MS
   if (st.lastBadId === d.id && now - st.lastNudgeTs < cadence) return { action: "hold", id: d.id, reason: "cooldown", goal }
   if (now - st.lastNudgeTs < cadence) return { action: "hold", id: d.id, reason: "cadence", goal }
-  return { action: "nudge", id: d.id, reason: d.reason, delivery: deliveryFor(st), sig: "", goal }
+  return { action: "nudge", id: d.id, reason: d.reason, delivery: deliveryFor(st), sig: "", goal, answer: d.answer || "" }
 }
 function deliveryFor(st) { return (st.nudges || 0) >= STEER_AFTER ? "steer" : "queue" }
 
@@ -201,7 +223,30 @@ function checkRequestLog(entries, sinceMs, exists = existsSync) {
   return { ok: true, total, referenced, reason: "referenced " + referenced + "/" + total }
 }
 
-export const _test = { textOf, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog }
+// Outcomes that mean the session was deliberately stopped/aborted by the orchestrator or user.
+// The gate must NEVER resurrect these (root-cause #1).
+const STOPPED_OUTCOMES = new Set(["interrupted", "aborted", "cancelled", "canceled"])
+
+// Governance scope (root-cause #2): govern a session ONLY if
+//   - it is a CHILD (has parentID) — never the root/primary agent, and
+//   - its parent is explicitly opted-in via the targets file, and
+//   - it is not in a stopped/aborted outcome.
+// Empty targets => govern nothing (safe default). Pure & testable.
+function governs(meta, targets) {
+  if (!meta || !meta.parentID) return false
+  if (!targets || targets.size === 0) return false
+  if (!targets.has(meta.parentID)) return false
+  if (meta.outcome && STOPPED_OUTCOMES.has(String(meta.outcome).toLowerCase())) return false
+  return true
+}
+
+function parseTargets(text) {
+  const t = new Set()
+  for (const tok of String(text || "").split(/[\s,]+/)) { const s = tok.trim(); if (s.startsWith("ses_")) t.add(s) }
+  return t
+}
+
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -218,10 +263,14 @@ function promptSender(ctx) {
   if (ctx?.client?.session?.prompt) return (sid, text, delivery) => ctx.client.session.prompt({ sessionID: sid, text, delivery })
   return null
 }
-// List session ids so the gate works for ANY session with a GOAL, not a hardcoded seed.
+// List session META ({id,parentID,outcome}) so governance can scope to opted-in parents
+// and skip stopped children — without a hardcoded seed.
 function sessionLister(ctx) {
   const s = ctx?.session || ctx?.client?.session
-  if (s?.list) return async () => { const r = await s.list(); const a = Array.isArray(r) ? r : (r?.data || []); return a.map(x => x?.id || x?.sessionID).filter(Boolean) }
+  if (s?.list) return async () => {
+    const r = await s.list(); const a = Array.isArray(r) ? r : (r?.data || [])
+    return a.map(x => ({ id: x?.id || x?.sessionID, parentID: x?.parentID || x?.parentId || null, outcome: x?.outcome || null })).filter(m => m.id)
+  }
   return null
 }
 const NUDGE_TEXT = (fail, goal) =>
@@ -234,6 +283,59 @@ const NUDGE_TEXT = (fail, goal) =>
   "Never close by claiming 'nothing found' without first opening the class decision-map and README. " +
   "Continue your GOAL; stop only when truly done, then write SUBAGENT-DONE and the proof."
 
+// Pure: build the prompt for the LLM reviewer. It writes a SHORT, SPECIFIC critique of THIS turn
+// (not a template), so repeated nudges never read identical. The rule-gate already decided this
+// turn fails (`fail`); the model only explains precisely what is missing and the exact next step.
+function buildReviewPrompt(goal, answer, fail) {
+  const a = String(answer || "").slice(-REVIEW_ANSWER_CAP) || "(the subagent produced no finished answer yet)"
+  return [
+    "You are a STRICT bug-bounty reviewer gating a sub-agent. Do NOT do the hunting; judge its last turn.",
+    "The sub-agent's GOAL: " + (goal || "(none)"),
+    "A deterministic gate already REJECTED this turn. Machine reason: " + fail,
+    "",
+    "The sub-agent's last answer (verbatim, may be truncated):",
+    "<<<", a, ">>>",
+    "",
+    "Write a critique of 2-4 short sentences, addressed to the sub-agent as 'you', that:",
+    "1) names the SPECIFIC thing missing in THIS answer (quote its own words/variables where possible),",
+    "2) gives the exact next action — which archive file under repo-extracts\\ to open (playbooks/<class>-decision-map.md and the matching PayloadsAllTheThings/<class>/README.md), and which OBSERVATION CHANNEL (response diff / OOB callback / secondary sink / timing / pending) is required for this bug class,",
+    "3) insists it must emit/repair the VAR-LEDGER table (one row per controllable variable, each citing a real archive path and its observation channel) and must NOT stop until the GOAL is proven.",
+    "Be concrete and vary your wording from any prior nudge. No preamble, no headings, no markdown fences — just the critique text. Never tell it the bug is absent.",
+  ].join("\n")
+}
+
+// Adapter: find OpenCode's text-generation API for the reviewer. Returns async (model, prompt)=>string, or null.
+function reviewer(ctx) {
+  const gt = ctx?.experimental?.generate?.text || ctx?.client?.experimental?.generate?.text
+    || ctx?.generate?.text || ctx?.client?.generate?.text
+  if (typeof gt !== "function") return null
+  return async (model, prompt) => {
+    const [providerID, ...rest] = String(model).split("/")
+    const modelID = rest.join("/")
+    // try the object-model shape first, then a few common fallbacks; any throw -> null (caller falls back)
+    const attempts = [
+      { model: { providerID, modelID }, prompt },
+      { model, prompt },
+      { providerID, modelID, prompt },
+    ]
+    for (const args of attempts) {
+      try {
+        const r = await gt(args)
+        const t = (typeof r === "string") ? r : (r?.text || r?.data?.text || r?.output || r?.content || "")
+        if (t && String(t).trim()) return String(t).trim()
+      } catch { /* try next shape */ }
+    }
+    return null
+  }
+}
+function withTimeout(p, ms) { return Promise.race([p, new Promise((res) => setTimeout(() => res(null), ms))]) }
+// Sanitize the model's critique into a single deliverable nudge; fall back to the static template.
+function reviewMessage(raw, fail, goal) {
+  const t = String(raw || "").replace(/```[\s\S]*?```/g, " ").replace(/\s+\n/g, "\n").trim()
+  if (!t || t.length < 20) return NUDGE_TEXT(fail, goal)
+  return "❌ SUBAGENT-GOAL-GATE rejected your last turn.\n" + (goal ? "YOUR GOAL: " + goal + "\n" : "") + t.slice(0, 1400)
+}
+
 export default {
   id: "subagent-goal-gate",
   async setup(ctx) {
@@ -242,29 +344,24 @@ export default {
     const handle = { timer: null, disposed: false, dispose() { if (this.timer) { clearInterval(this.timer); this.timer = null } this.disposed = true } }
     G.__subagentGoalGate = handle
 
-    const children = new Set()
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v11 keys=" + Object.keys(ctx || {}).join(","))
-    // Optional back-compat seed; real discovery is via sessionLister + GOAL marker each poll.
-    // logfileOf: map a session to its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
+    log("SETUP v14 keys=" + Object.keys(ctx || {}).join(","))
+    // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
       const j = JSON.parse(readFileSync(V32 + "\\v5_agents.json", "utf8"))
-      for (const k of Object.keys(j)) {
-        const sid = j[k]?.session
-        if (sid) { children.add(sid); slot(sid); logfileOf[sid] = (j[k]?.dir || (V32 + "\\" + k)) + "\\http-archive-log.jsonl" }
-      }
-      log("seeded children=" + children.size)
-    } catch (e) { log("seed-note (discovery is dynamic via GOAL)", String(e?.message || e).slice(0, 80)) }
+      for (const k of Object.keys(j)) { const sid = j[k]?.session; if (sid) logfileOf[sid] = (j[k]?.dir || (V32 + "\\" + k)) + "\\http-archive-log.jsonl" }
+    } catch (e) { /* archlog mapping optional */ }
     function readReqLog(sid) {
       const f = logfileOf[sid]; if (!f || !existsSync(f)) return null
       try { return readFileSync(f, "utf8").split(/\r?\n/).filter(Boolean).slice(-400).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) } catch { return null }
     }
+    function loadTargets() { try { return parseTargets(readFileSync(TARGETS_FILE, "utf8")) } catch { return new Set() } }
     // prune stale persisted entries
     const cut = Date.now() - STATE_TTL_MS
-    for (const sid of Object.keys(persisted)) if (!children.has(sid) && (persisted[sid].touched || 0) < cut) delete persisted[sid]
+    for (const sid of Object.keys(persisted)) if ((persisted[sid].touched || 0) < cut) delete persisted[sid]
 
     let lastInactiveLog = 0
     let polling = false
@@ -274,13 +371,19 @@ export default {
       try { await pollBody() } finally { polling = false }
     }
     async function pollBody() {
-      const rc = contextReader(ctx), sp = promptSender(ctx), ls = sessionLister(ctx)
+      const rc = contextReader(ctx), sp = promptSender(ctx), ls = sessionLister(ctx), rv = reviewer(ctx)
       if (!rc || !sp) { const t = Date.now(); if (t - lastInactiveLog > INACTIVE_LOG_MS) { lastInactiveLog = t; log("GATE-INACTIVE (no session api) — not gating; keys=" + Object.keys(ctx || {}).join(",")) } return }
       if (!enabled()) return
-      // dynamic discovery: add every live session; ungoverned ones (no GOAL) self-skip in decide()
-      if (ls) { try { for (const sid of await ls()) { children.add(sid); slot(sid) } } catch (e) { log("list-err", String(e?.message || e).slice(0, 100)) } }
+      const targets = loadTargets()
+      if (targets.size === 0) { const t = Date.now(); if (t - lastInactiveLog > INACTIVE_LOG_MS) { lastInactiveLog = t; log("GATE-IDLE (no targets in plugin-gate.targets) — governing nothing") } return }
+      if (!ls) { log("no session.list api — cannot scope safely; governing nothing"); return }
+      let metas = []
+      try { metas = await ls() } catch (e) { log("list-err", String(e?.message || e).slice(0, 100)); return }
+      // Govern ONLY children of opted-in parents, never the parent/root, never stopped sessions.
+      const governed = metas.filter(m => governs(m, targets))
       let dirty = false
-      for (const sid of children) {
+      for (const meta of governed) {
+        const sid = meta.id
         try {
           let items
           try { items = messagesOf(await rc(sid)) } catch (e) { log("ctx-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)); continue }
@@ -304,8 +407,16 @@ export default {
           if (p.action === "hold" || p.action === "skip") { continue }
           if (p.action === "nudge") {
             st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
-            const r = await sendWithFallback(sp, sid, NUDGE_TEXT(p.reason, p.goal), p.delivery || "queue")
-            log("POLL-NUDGE", String(sid).slice(0, 14), "n", st.nudges, "via", r.via, "fail=" + p.reason, "sent=" + r.sent, r.err || "")
+            let msg = NUDGE_TEXT(p.reason, p.goal), via2 = "static"
+            if (REVIEW_MODEL && rv) {
+              try {
+                const critique = await withTimeout(rv(REVIEW_MODEL, buildReviewPrompt(p.goal, p.answer, p.reason)), REVIEW_TIMEOUT_MS)
+                if (critique) { msg = reviewMessage(critique, p.reason, p.goal); via2 = "llm" }
+                else via2 = "static(llm-empty)"
+              } catch (e) { via2 = "static(llm-err)"; log("review-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 80)) }
+            }
+            const r = await sendWithFallback(sp, sid, msg, p.delivery || "queue")
+            log("POLL-NUDGE", String(sid).slice(0, 14), "n", st.nudges, "via", r.via, "src", via2, "fail=" + p.reason, "sent=" + r.sent, r.err || "")
           }
         } catch (e) { log("poll-item-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 120)) }
       }
@@ -322,9 +433,8 @@ export default {
               const ev = raw?.event ? raw.event : raw
               const type = ev?.type || raw?.type || "?"
               const props = ev?.properties || ev?.payload || ev?.data || raw?.properties || {}
-              if (type === "session.created") { const info = props.info || {}; if (info.parentID && info.id) { children.add(info.id); slot(info.id) } }
-              else if (type === "session.deleted") { const id = props.info?.id || props.sessionID; if (id) children.delete(id) }
-              else if (type === "session.idle") { const sid = props.sessionID || ev?.sessionID; if (sid && children.has(sid)) setTimeout(() => { void pollOnce().catch(() => {}) }, 500) }
+              // Any child going idle may need evaluation; pollBody re-scopes via targets+governs, so just trigger a poll.
+              if (type === "session.idle") setTimeout(() => { void pollOnce().catch(() => {}) }, 500)
             }
           } catch (e) { log("stream-err", String(e?.message || e).slice(0, 200)) }
         })()
@@ -332,7 +442,7 @@ export default {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v11 ms=" + POLL_MS)
+    log("polling started v14 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
   },
 }

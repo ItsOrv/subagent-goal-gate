@@ -58,5 +58,51 @@ ok(checkRequestLog([{ ts: b + 1, arch: null }, { ts: b + 2, arch: null }], b * 1
 ok(checkRequestLog([{ ts: b + 1, arch: "repo-extracts/PayloadsAllTheThings/Command Injection/README.md" }], b * 1000, existsReal).ok, "a referenced request → ok")
 ok(checkRequestLog([], b * 1000, existsReal).ok, "no new requests → ok")
 
+console.log("# governance scope + stop-detection (v12 root-cause fixes)")
+const { governs, parseTargets } = _test
+const T = parseTargets("ses_TICKET  ses_PHONIX\nses_bad, not_a_session")
+ok(T.has("ses_TICKET") && T.has("ses_PHONIX") && T.size === 3, "parseTargets keeps ses_* tokens only")
+ok(governs({ id: "ses_c", parentID: "ses_TICKET", outcome: "succeeded" }, T) === true, "child of targeted parent, succeeded → govern")
+ok(governs({ id: "ses_TICKET", parentID: null, outcome: "succeeded" }, T) === false, "the PARENT/root itself → never govern (fix #2)")
+ok(governs({ id: "ses_x", parentID: "ses_OTHER", outcome: "succeeded" }, T) === false, "child of a NON-targeted parent (other project) → ignore (fix #2)")
+ok(governs({ id: "ses_c", parentID: "ses_TICKET", outcome: "interrupted" }, T) === false, "stopped child (interrupted) → never resurrect (fix #1)")
+ok(governs({ id: "ses_c", parentID: "ses_TICKET", outcome: "aborted" }, T) === false, "aborted child → never resurrect (fix #1)")
+ok(governs({ id: "ses_c", parentID: "ses_TICKET", outcome: "succeeded" }, new Set()) === false, "empty targets → govern nothing (safe default)")
+ok(governs({ id: "ses_c", parentID: null, outcome: "succeeded" }, new Set()) === false, "no parent + no targets → nothing")
+
+console.log("# stop-declaration (v13: graceful STOPPED must not be resurrected)")
+const { isStopDeclaration } = _test
+const GOALm = { type: "user", id: "g", text: "GOAL: hunt RCE" }
+const mk = (t) => [GOALm, { type: "assistant", id: "s", finish: "stop", content: [{ type: "text", text: t }] }, { type: "idle" }]
+ok(isStopDeclaration("STOPPED"), "bare STOPPED → stop")
+ok(isStopDeclaration("Standing down."), "Standing down → stop")
+ok(isStopDeclaration("SUBAGENT-STOPPED"), "SUBAGENT-STOPPED → stop")
+ok(!isStopDeclaration("I ran a test and the request was stopped midway because the server reset the connection, so I will retry with a different payload now"), "long prose mentioning stopped → NOT a stop")
+ok(decide(mk("STOPPED"), existsLoose).action === "skip", "governed child that said STOPPED → skip (no resurrect)")
+ok(decide(mk("no ledger here"), existsLoose).action === "nudge", "normal non-ledger answer → still nudge (regression)")
+
+console.log("# LLM reviewer layer (v14: model-written critique, gate still rule-based)")
+const { buildReviewPrompt, reviewMessage, reviewer } = _test
+const rp = buildReviewPrompt("hunt RCE", "here is my answer with no table", "missing VAR-LEDGER block")
+ok(/hunt RCE/.test(rp) && /missing VAR-LEDGER block/.test(rp) && /no table/.test(rp), "review prompt embeds goal, fail reason, and the answer")
+ok(/VAR-LEDGER/.test(rp) && /observation channel|OBSERVATION CHANNEL/i.test(rp), "review prompt states the contract it must restore")
+ok(buildReviewPrompt("g", "", "f").includes("no finished answer"), "empty answer handled")
+// reviewMessage: good critique is wrapped; junk/empty falls back to the static template
+ok(reviewMessage("You never opened the lfi decision-map; open playbooks/lfi-decision-map.md and prove via OOB.", "f", "g").includes("lfi-decision-map"), "valid critique passed through")
+ok(reviewMessage("", "missing VAR-LEDGER block", "GG").includes("append a VAR-LEDGER table row per controllable variable"), "empty critique → static fallback")
+ok(reviewMessage("short", "missing VAR-LEDGER block", "GG").includes("append a VAR-LEDGER table row per controllable variable"), "too-short critique → static fallback")
+ok(reviewMessage("x".repeat(40), "f", "G").startsWith("❌ SUBAGENT-GOAL-GATE"), "critique gets the gate header + goal line")
+// reviewer adapter: present/absent detection + shape negotiation + graceful failure
+ok(reviewer({}) === null, "no generate api → null (caller uses static)")
+let got = null
+const rvFake = reviewer({ experimental: { generate: { text: async (a) => { got = a; return "CRITIQUE-OK" } } } })
+ok(typeof rvFake === "function", "generate.text present → adapter function")
+ok((await rvFake("prov/model-x", "PROMPT")) === "CRITIQUE-OK", "adapter returns the model text")
+ok(got && got.model && got.model.providerID === "prov" && got.model.modelID === "model-x", "adapter splits provider/model id")
+const rvThrow = reviewer({ experimental: { generate: { text: async () => { throw new Error("boom") } } } })
+ok((await rvThrow("p/m", "x")) === null, "adapter swallows throws → null (graceful fallback)")
+const rvEmpty = reviewer({ generate: { text: async () => ({ text: "" }) } })
+ok((await rvEmpty("p/m", "x")) === null, "adapter: empty text across shapes → null")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
