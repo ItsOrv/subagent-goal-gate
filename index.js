@@ -24,6 +24,7 @@ const STATE_TTL_MS = 86_400_000  // prune persisted entries untouched for a day
 // decides pass/fail; the model only writes the message. "providerID/modelID" (e.g. a free
 // OpenCode model). Empty => static template only.
 const REVIEW_MODEL = E.SUBAGENT_GATE_REVIEW_MODEL || ""
+const REVIEW_MODEL_FILE = V32 + "\\plugin-gate.review-model"   // optional: one line "providerID/modelID" (hot, no restart)
 const REVIEW_TIMEOUT_MS = Number(E.SUBAGENT_GATE_REVIEW_TIMEOUT_MS || 25_000)
 const REVIEW_ANSWER_CAP = 6000   // truncate the reviewed answer so the prompt stays small/cheap
 const FINAL_FINISH = new Set(["stop", "end_turn", "length", "content-filter"])
@@ -35,6 +36,11 @@ const STRONG_EVIDENCE_RE = /playbooks[\\/][a-z0-9]+-decision-map\.md|PayloadsAll
 
 function log(...a) { try { appendFileSync(LOG, new Date().toISOString() + " " + a.join(" ") + "\n") } catch {} }
 function enabled() { try { return existsSync(ENABLE) } catch { return false } }
+// Which model writes the critique: a file (hot, no restart) wins, else the env var, else "" (static template).
+function reviewModel() {
+  try { const s = readFileSync(REVIEW_MODEL_FILE, "utf8").split(/\r?\n/).map(x => x.trim()).find(x => x && !x.startsWith("#")); if (s) return s } catch {}
+  return REVIEW_MODEL
+}
 
 // ── pure helpers (exported for tests) ───────────────────────────────────────
 
@@ -229,20 +235,24 @@ const STOPPED_OUTCOMES = new Set(["interrupted", "aborted", "cancelled", "cancel
 
 // Governance scope (root-cause #2): govern a session ONLY if
 //   - it is a CHILD (has parentID) — never the root/primary agent, and
-//   - its parent is explicitly opted-in via the targets file, and
+//   - its parent is explicitly opted-in via the targets file — by the parent's session id
+//     OR by the parent's chat TITLE (so an agent that doesn't know its own id can opt in
+//     just by its chat name, e.g. a line "TICKET"), and
 //   - it is not in a stopped/aborted outcome.
 // Empty targets => govern nothing (safe default). Pure & testable.
-function governs(meta, targets) {
+function governs(meta, targets, parentTitle) {
   if (!meta || !meta.parentID) return false
   if (!targets || targets.size === 0) return false
-  if (!targets.has(meta.parentID)) return false
+  if (!targets.has(meta.parentID) && !(parentTitle && targets.has(parentTitle))) return false
   if (meta.outcome && STOPPED_OUTCOMES.has(String(meta.outcome).toLowerCase())) return false
   return true
 }
 
+// One opt-in token per line (a session id OR a chat title, which may contain spaces).
+// Blank lines and #-comments are ignored.
 function parseTargets(text) {
   const t = new Set()
-  for (const tok of String(text || "").split(/[\s,]+/)) { const s = tok.trim(); if (s.startsWith("ses_")) t.add(s) }
+  for (const line of String(text || "").split(/\r?\n/)) { const s = line.trim(); if (s && !s.startsWith("#")) t.add(s) }
   return t
 }
 
@@ -269,7 +279,7 @@ function sessionLister(ctx) {
   const s = ctx?.session || ctx?.client?.session
   if (s?.list) return async () => {
     const r = await s.list(); const a = Array.isArray(r) ? r : (r?.data || [])
-    return a.map(x => ({ id: x?.id || x?.sessionID, parentID: x?.parentID || x?.parentId || null, outcome: x?.outcome || null })).filter(m => m.id)
+    return a.map(x => ({ id: x?.id || x?.sessionID, parentID: x?.parentID || x?.parentId || null, outcome: x?.outcome || null, title: x?.title || "" })).filter(m => m.id)
   }
   return null
 }
@@ -347,7 +357,7 @@ export default {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v14 keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v15 keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -380,7 +390,10 @@ export default {
       let metas = []
       try { metas = await ls() } catch (e) { log("list-err", String(e?.message || e).slice(0, 100)); return }
       // Govern ONLY children of opted-in parents, never the parent/root, never stopped sessions.
-      const governed = metas.filter(m => governs(m, targets))
+      // Opt-in matches the parent by session id OR by chat title.
+      const titleById = {}
+      for (const m of metas) if (m.id) titleById[m.id] = m.title || ""
+      const governed = metas.filter(m => governs(m, targets, titleById[m.parentID]))
       let dirty = false
       for (const meta of governed) {
         const sid = meta.id
@@ -408,9 +421,10 @@ export default {
           if (p.action === "nudge") {
             st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
             let msg = NUDGE_TEXT(p.reason, p.goal), via2 = "static"
-            if (REVIEW_MODEL && rv) {
+            const rm = reviewModel()
+            if (rm && rv) {
               try {
-                const critique = await withTimeout(rv(REVIEW_MODEL, buildReviewPrompt(p.goal, p.answer, p.reason)), REVIEW_TIMEOUT_MS)
+                const critique = await withTimeout(rv(rm, buildReviewPrompt(p.goal, p.answer, p.reason)), REVIEW_TIMEOUT_MS)
                 if (critique) { msg = reviewMessage(critique, p.reason, p.goal); via2 = "llm" }
                 else via2 = "static(llm-empty)"
               } catch (e) { via2 = "static(llm-err)"; log("review-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 80)) }
@@ -442,7 +456,7 @@ export default {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v14 ms=" + POLL_MS)
+    log("polling started v15 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
   },
 }
