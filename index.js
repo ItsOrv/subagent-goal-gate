@@ -1,5 +1,13 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync, renameSync } from "node:fs"
 
+// Host-path adaptation: the plugin is authored with Windows-style backslash paths (its real home).
+// On a non-Windows host (e.g. a Linux test harness) translate "\" to "/" at the fs boundary ONLY,
+// so the SAME code runs faithfully on both. On Windows fsp() is identity → zero behavior change.
+const IS_WIN = (typeof process !== "undefined" && process.platform === "win32")
+function fsp(p) { return IS_WIN ? p : String(p).replace(/\\/g, "/") }
+// Existence check that honors the host separator (used as the default for the pure helpers).
+const EX = (p) => { try { return existsSync(fsp(p)) } catch { return false } }
+
 // Paths are configurable via env so the plugin is reusable on any machine/project.
 //   SUBAGENT_GATE_ROOT  : base working dir            (default "C:\\bug bounty")
 //   SUBAGENT_GATE_V32   : control dir for logs/state  (default <ROOT>\\research\\v32)
@@ -25,7 +33,7 @@ const STATE_TTL_MS = 86_400_000  // prune persisted entries untouched for a day
 // OpenCode model). Empty => static template only.
 const REVIEW_MODEL = E.SUBAGENT_GATE_REVIEW_MODEL || ""
 const REVIEW_MODEL_FILE = V32 + "\\plugin-gate.review-model"   // optional: one line "providerID/modelID" (hot, no restart)
-const REVIEW_TIMEOUT_MS = Number(E.SUBAGENT_GATE_REVIEW_TIMEOUT_MS || 25_000)
+const REVIEW_TIMEOUT_MS = Number(E.SUBAGENT_GATE_REVIEW_TIMEOUT_MS || 60_000)
 const REVIEW_ANSWER_CAP = 6000   // truncate the reviewed answer so the prompt stays small/cheap
 const FINAL_FINISH = new Set(["stop", "end_turn", "length", "content-filter"])
 // "give-up" language a lazy subagent uses to close a turn without really searching the archive.
@@ -34,11 +42,11 @@ const GIVEUP_RE = /\b(no|not|nothing|none|couldn'?t|could not|unable to)\b[^.\n]
 // a decision-map or a category README under the archive.
 const STRONG_EVIDENCE_RE = /playbooks[\\/][a-z0-9]+-decision-map\.md|PayloadsAllTheThings[\\/][^|\r\n`]+[\\/]README\.md|hacktricks[\\/]pentesting-web[\\/]/i
 
-function log(...a) { try { appendFileSync(LOG, new Date().toISOString() + " " + a.join(" ") + "\n") } catch {} }
-function enabled() { try { return existsSync(ENABLE) } catch { return false } }
+function log(...a) { try { appendFileSync(fsp(LOG), new Date().toISOString() + " " + a.join(" ") + "\n") } catch {} }
+function enabled() { try { return existsSync(fsp(ENABLE)) } catch { return false } }
 // Which model writes the critique: a file (hot, no restart) wins, else the env var, else "" (static template).
 function reviewModel() {
-  try { const s = readFileSync(REVIEW_MODEL_FILE, "utf8").split(/\r?\n/).map(x => x.trim()).find(x => x && !x.startsWith("#")); if (s) return s } catch {}
+  try { const s = readFileSync(fsp(REVIEW_MODEL_FILE), "utf8").split(/\r?\n/).map(x => x.trim()).find(x => x && !x.startsWith("#")); if (s) return s } catch {}
   return REVIEW_MODEL
 }
 
@@ -80,7 +88,7 @@ function djb2(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5
 // answer (path may be inside the row OR in an evidence block — fixes format rigidity).
 // Signature for novelty = the set of row VARIABLES + the set of real PATHS only; volatile cells
 // (payload/diff/counters) are excluded, so a trivial one-char tweak cannot fake novelty.
-function parseLedger(text, exists = existsSync) {
+function parseLedger(text, exists = EX) {
   const vars = new Set()
   let dataRows = 0, rowsWithObs = 0
   for (const ln of text.split(/\r?\n/)) {
@@ -108,7 +116,7 @@ function parseLedger(text, exists = existsSync) {
   return { dataRows, rowsWithObs, realPaths: realPaths.size, sig, ok }
 }
 
-function checkContract(text, exists = existsSync) {
+function checkContract(text, exists = EX) {
   if (!/VAR-LEDGER/i.test(text)) return { ok: false, reason: "missing VAR-LEDGER block", realRows: 0, sig: "" }
   const r = parseLedger(text, exists)
   if (!r.dataRows) return { ok: false, reason: "VAR-LEDGER present but no data rows (need variable|class|…)", realRows: 0, sig: "" }
@@ -148,7 +156,7 @@ function isStopDeclaration(text) {
   return firstLine.length <= 60 && /^(STOPPED|SUBAGENT-STOPPED|HALTED|STANDING DOWN)\b/i.test(firstLine)
 }
 // Did the answer cite a REAL decision-map / category README / hacktricks page (deep search), not a shallow grep?
-function hasStrongEvidence(text, exists = existsSync) {
+function hasStrongEvidence(text, exists = EX) {
   let m
   PATH_RE.lastIndex = 0
   while ((m = PATH_RE.exec(text)) !== null) {
@@ -169,7 +177,7 @@ async function sendWithFallback(sp, sid, text, delivery) {
 }
 
 // Evaluate the session's last completed answer. Pure. Governs only if the session has a GOAL. {action,id,reason,sig,goal}
-function decide(items, exists = existsSync) {
+function decide(items, exists = EX) {
   if (!Array.isArray(items) || !items.length) return { action: "skip", reason: "empty" }
   const goal = getGoal(items)
   if (!goal) return { action: "skip", reason: "no GOAL set for this session (ungoverned)" }
@@ -196,7 +204,7 @@ function decide(items, exists = existsSync) {
 }
 
 // Fold timing / novelty / delivery into a final plan for one session. Pure & testable.
-function plan(items, st, now, exists = existsSync) {
+function plan(items, st, now, exists = EX) {
   const d = decide(items, exists)
   const goal = d.goal || ""
   if (d.action === "pass") {
@@ -219,7 +227,7 @@ function shouldEarlySkip(st, lid) { return !!lid && lid === st.lastSeenId && !st
 
 // Per-REQUEST layer: audit the archlog.py JSONL ({ts,method,url,status,arch}). Pure.
 // Fails if, since the last answer, the agent made target requests but NONE referenced a real archive file.
-function checkRequestLog(entries, sinceMs, exists = existsSync) {
+function checkRequestLog(entries, sinceMs, exists = EX) {
   const win = (entries || []).filter(e => e && typeof e.ts === "number" && e.ts * 1000 >= sinceMs - 1000)
   const total = win.length
   if (total === 0) return { ok: true, total: 0, referenced: 0, reason: "no new target requests" }
@@ -260,8 +268,8 @@ export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, de
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
-function loadState() { try { return JSON.parse(readFileSync(STATE_FILE, "utf8")) } catch { return {} } }
-function saveState(s) { try { const t = STATE_FILE + ".tmp"; writeFileSync(t, JSON.stringify(s)); renameSync(t, STATE_FILE) } catch {} }
+function loadState() { try { return JSON.parse(readFileSync(fsp(STATE_FILE), "utf8")) } catch { return {} } }
+function saveState(s) { try { const t = fsp(STATE_FILE + ".tmp"); writeFileSync(t, JSON.stringify(s)); renameSync(t, fsp(STATE_FILE)) } catch {} }
 function messagesOf(r) { if (!r) return []; if (Array.isArray(r)) return r; for (const k of ["data", "messages", "context"]) if (Array.isArray(r[k])) return r[k]; return [] }
 function contextReader(ctx) {
   if (ctx?.session?.context) return (sid) => ctx.session.context({ sessionID: sid })
@@ -346,29 +354,88 @@ function reviewMessage(raw, fail, goal) {
   return "❌ SUBAGENT-GOAL-GATE rejected your last turn.\n" + (goal ? "YOUR GOAL: " + goal + "\n" : "") + t.slice(0, 1400)
 }
 
+// ── server() entry (opencode 1.x: default export { server }) ────────────────
+// This opencode line hands the plugin an SDK `client` + `serverUrl` instead of the desktop's
+// `setup(ctx)` with session/event/experimental. We build a ctx shaped exactly like the desktop's,
+// backed by the local HTTP /api/* routes (whose message shape is identical), so the SAME runtime runs.
+function buildFetchCtx(input) {
+  const base = String(input?.serverUrl || "http://127.0.0.1:4096").replace(/\/+$/, "")
+  const dir = input?.directory ? ("?directory=" + encodeURIComponent(input.directory)) : ""
+  const J = async (url, opt) => { const r = await fetch(url, opt); const t = await r.text(); let j = null; try { j = t ? JSON.parse(t) : null } catch {} if (!r.ok) throw new Error("HTTP " + r.status + " " + t.slice(0, 120)); return j }
+  const GET = (p) => J(base + p + dir)
+  const POST = (p, body) => J(base + p + dir, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) })
+  // reviewer scratch session (one, reused) created lazily with the requested model
+  const G = globalThis
+  async function reviewerSession(model) {
+    if (G.__gateReviewerSid) return G.__gateReviewerSid
+    const [providerID, ...rest] = String(model).split("/"); const id = rest.join("/") || providerID
+    const r = await POST("/session", { title: "__gate_reviewer", model: { id, providerID } })
+    G.__gateReviewerSid = r?.id
+    return G.__gateReviewerSid
+  }
+  return {
+    __server: true,
+    session: {
+      list: () => GET("/api/session"),
+      context: ({ sessionID }) => GET("/api/session/" + sessionID + "/context"),
+      prompt: ({ sessionID, text, delivery }) => POST("/api/session/" + sessionID + "/prompt", { prompt: { text }, delivery: delivery === "steer" ? "steer" : "queue" }),
+    },
+    experimental: {
+      generate: {
+        text: async ({ model, prompt }) => {
+          const sid = await reviewerSession(model); if (!sid) return null
+          const before = (await GET("/api/session/" + sid + "/context"))?.data?.length || 0
+          await POST("/api/session/" + sid + "/prompt", { prompt: { text: prompt }, delivery: "queue" })
+          for (let i = 0; i < 28; i++) {
+            await new Promise((r) => setTimeout(r, 2000))
+            const items = (await GET("/api/session/" + sid + "/context"))?.data || []
+            const fresh = items.slice(before)
+            const done = fresh.filter((x) => x && x.type === "assistant" && FINAL_FINISH.has(x.finish))
+            if (done.length) return { text: textOf(done[done.length - 1]) }
+          }
+          return null
+        },
+      },
+    },
+  }
+}
+
 export default {
   id: "subagent-goal-gate",
-  async setup(ctx) {
+  async server(input) { try { await startGate(buildFetchCtx(input)) } catch (e) { log("server-entry-err " + String(e?.message || e).slice(0, 160)) } return {} },
+  async setup(ctx) { return startGate(ctx) },
+}
+
+async function startGate(ctx) {
     const G = globalThis
-    if (G.__subagentGoalGate?.dispose) { try { G.__subagentGoalGate.dispose() } catch {} }
-    const handle = { timer: null, disposed: false, dispose() { if (this.timer) { clearInterval(this.timer); this.timer = null } this.disposed = true } }
+    const entry = (ctx && ctx.__server) ? "server" : "setup"
+    // Can THIS ctx actually gate (reach the session api)? Some runtimes invoke BOTH server() and
+    // setup() on the same default export, handing setup() a limited ctx with no session api. Never
+    // let such a powerless second instance dispose a healthy running one (that was the double-load bug).
+    const canGate = !!(contextReader(ctx) && promptSender(ctx))
+    const prev = G.__subagentGoalGate
+    if (prev && !prev.disposed) {
+      if (!canGate) { log("secondary entry=" + entry + " without session api — leaving active instance intact"); return () => {} }
+      try { prev.dispose() } catch {}   // new instance can gate → take over cleanly (single-flight)
+    }
+    const handle = { timer: null, disposed: false, canGate, dispose() { if (this.timer) { clearInterval(this.timer); this.timer = null } this.disposed = true } }
     G.__subagentGoalGate = handle
 
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v15 keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v16 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
-      const j = JSON.parse(readFileSync(V32 + "\\v5_agents.json", "utf8"))
+      const j = JSON.parse(readFileSync(fsp(V32 + "\\v5_agents.json"), "utf8"))
       for (const k of Object.keys(j)) { const sid = j[k]?.session; if (sid) logfileOf[sid] = (j[k]?.dir || (V32 + "\\" + k)) + "\\http-archive-log.jsonl" }
     } catch (e) { /* archlog mapping optional */ }
     function readReqLog(sid) {
-      const f = logfileOf[sid]; if (!f || !existsSync(f)) return null
-      try { return readFileSync(f, "utf8").split(/\r?\n/).filter(Boolean).slice(-400).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) } catch { return null }
+      const f = logfileOf[sid]; if (!f || !existsSync(fsp(f))) return null
+      try { return readFileSync(fsp(f), "utf8").split(/\r?\n/).filter(Boolean).slice(-400).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) } catch { return null }
     }
-    function loadTargets() { try { return parseTargets(readFileSync(TARGETS_FILE, "utf8")) } catch { return new Set() } }
+    function loadTargets() { try { return parseTargets(readFileSync(fsp(TARGETS_FILE), "utf8")) } catch { return new Set() } }
     // prune stale persisted entries
     const cut = Date.now() - STATE_TTL_MS
     for (const sid of Object.keys(persisted)) if ((persisted[sid].touched || 0) < cut) delete persisted[sid]
@@ -405,13 +472,13 @@ export default {
           const lid = latestId(items)
           if (shouldEarlySkip(st, lid)) continue
           st.lastSeenId = lid; dirty = true
-          let p = plan(items, st, Date.now(), existsSync)
+          let p = plan(items, st, Date.now(), EX)
           // Per-request layer: if the agent wired archlog.py, the message-level pass must also be backed
           // by at least one archive-referenced target request since the previous answer.
           if (p.action === "pass") {
             const entries = readReqLog(sid)
             if (entries) {
-              const rl = checkRequestLog(entries, st.lastPassTs || 0, existsSync)
+              const rl = checkRequestLog(entries, st.lastPassTs || 0, EX)
               if (!rl.ok) { p = { action: "nudge", id: p.id, reason: rl.reason, delivery: deliveryFor(st), sig: "", goal: p.goal } }
               else log("reqlog-ok", String(sid).slice(0, 14), rl.reason)
             }
@@ -456,7 +523,6 @@ export default {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v15 ms=" + POLL_MS)
+    log("polling started v16 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
-  },
 }
