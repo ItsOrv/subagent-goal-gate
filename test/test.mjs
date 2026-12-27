@@ -113,5 +113,29 @@ ok((await rvThrow("p/m", "x")) === null, "adapter swallows throws → null (grac
 const rvEmpty = reviewer({ generate: { text: async () => ({ text: "" }) } })
 ok((await rvEmpty("p/m", "x")) === null, "adapter: empty text across shapes → null")
 
+console.log("# per-response real-time layer (v17: mid-turn signal catch)")
+const { extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge } = _test
+ok(toolTextOf("hi") === "hi" && toolTextOf({text:"x"}) === "x" && toolTextOf([{text:"a"},{text:"b"}]) === "a\nb", "toolTextOf handles string/obj/array")
+const items2 = [
+  { type:"user", id:"u", text:"GOAL: prove XSS" },
+  { type:"assistant", id:"a1", finish:"tool-calls", content:[
+    { type:"text", text:"let me curl" },
+    { type:"tool", id:"call_1", name:"bash", state:{ status:"completed", input:{command:"curl https://t/?q=<x>"}, content:"HTTP/1.1 200 OK\n<html><x></html>" } },
+    { type:"tool", id:"call_2", name:"read", state:{ status:"pending", input:{} } },
+  ] },
+]
+const evs = extractToolEvents(items2)
+ok(evs.length === 1 && evs[0].id === "call_1" && evs[0].name === "bash", "extractToolEvents returns only COMPLETED tool calls")
+ok(/curl/.test(JSON.stringify(evs[0].input)) && /<x>/.test(evs[0].output), "tool event carries input + output")
+ok(isTargetTool("bash", {command:"curl https://t/?q=1"}, "HTTP/1.1 200 OK") === true, "bash+curl+HTTP → target")
+ok(isTargetTool("read", {path:"/etc/hosts"}, "127.0.0.1 localhost") === false, "local file read → not target")
+ok(isTargetTool("bash", {command:"grep xss notes"}, "notes.txt: xss ideas") === false, "local grep → not target")
+const rjp = buildResponseJudgePrompt("prove XSS", evs[0])
+ok(/prove XSS/.test(rjp) && /<x>/.test(rjp) && /OK/.test(rjp) && /STEER/.test(rjp), "response-judge prompt embeds goal, response, and OK/STEER protocol")
+ok(parseJudge("OK").steer === false, "judge OK → no steer")
+ok(parseJudge("STEER: the 200 reflected <x> unescaped — open xss-decision-map.md and fire a breakout payload").steer === true, "judge STEER → steer with directive")
+ok(parseJudge("STEER: x").steer === false, "judge STEER with too-short directive → ignored")
+ok(parseJudge("the response looks fine honestly").steer === false, "prose without STEER: → no steer")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

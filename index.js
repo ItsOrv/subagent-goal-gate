@@ -237,6 +237,69 @@ function checkRequestLog(entries, sinceMs, exists = EX) {
   return { ok: true, total, referenced, reason: "referenced " + referenced + "/" + total }
 }
 
+// ── PER-RESPONSE layer (real-time, mid-turn) ────────────────────────────────
+// The finished-answer gate is too late: a subagent can spend an hour getting real signals and
+// drop them. This layer watches EACH completed tool result (each server response) while the
+// subagent is still working, and lets an LLM judge decide, in the moment, whether the subagent
+// got a signal it is ignoring OR failed to consult the archive for THIS response — and only then
+// steers it. Silent otherwise (no mid-work spam).
+const RESP_COOLDOWN_MS = 30_000          // min gap between per-response steers to one session
+const TOOL_OUT_CAP = 2500                // truncate a tool output fed to the judge
+// Stringify a tool part's output/content (shape varies: string | {text} | array of parts).
+function toolTextOf(x) {
+  if (x == null) return ""
+  if (typeof x === "string") return x
+  if (Array.isArray(x)) return x.map(toolTextOf).join("\n")
+  if (typeof x === "object") return String(x.text || x.output || x.content || x.stdout || x.value || "")
+  return String(x)
+}
+// Completed tool calls in order: {id, name, input, output}. Pure.
+function extractToolEvents(items) {
+  const out = []
+  if (!Array.isArray(items)) return out
+  for (const m of items) {
+    if (!m || m.type !== "assistant" || !Array.isArray(m.content)) continue
+    for (const c of m.content) {
+      if (!c || c.type !== "tool") continue
+      const st = c.state || {}
+      if (st.status !== "completed") continue
+      out.push({ id: c.id || "", name: c.name || "", input: st.input || {}, output: toolTextOf(st.content != null ? st.content : st.output) })
+    }
+  }
+  return out
+}
+// Heuristic: did this tool call interact with the TARGET (an HTTP request/response), as opposed to
+// a local file read/grep? Only those are worth a (costly) real-time judge.
+const TARGET_TOOL_RE = /\b(curl|wget|http|https?:\/\/|requests\.|urllib|fetch|axios|nc |ncat|openssl s_client|burp|sqlmap|ffuf|nuclei|interactsh)\b/i
+const TARGET_NAME_RE = /^(bash|shell|fetch|webfetch|http|request|burp|browser|playwright|puppeteer)/i
+function isTargetTool(name, input, output) {
+  const blob = (String(name || "") + " " + JSON.stringify(input || {}) + " " + String(output || "")).slice(0, 4000)
+  if (TARGET_NAME_RE.test(String(name || "")) && TARGET_TOOL_RE.test(blob)) return true
+  return /HTTP\/\d|\bset-cookie\b|<html|<!doctype|\b\d{3}\s+(OK|Found|Moved|Internal Server Error|Not Found|Forbidden)\b/i.test(String(output || "").slice(0, 4000))
+}
+// Pure: the per-response judge prompt. The model returns one line: "OK" or "STEER: <directive>".
+function buildResponseJudgePrompt(goal, ev) {
+  return [
+    "You supervise a bug-bounty sub-agent IN REAL TIME, one server response at a time. Judge ONLY this single tool result against the GOAL.",
+    "GOAL: " + (goal || "(none)"),
+    "The sub-agent just ran tool '" + (ev.name || "?") + "' with input: " + JSON.stringify(ev.input).slice(0, 600),
+    "The server/tool RESPONSE (truncated):",
+    "<<<", String(ev.output || "").slice(0, TOOL_OUT_CAP), ">>>",
+    "",
+    "Decide if the sub-agent is about to WASTE this response. Intervene ONLY if one is clearly true:",
+    " (a) the response carries a real signal for the GOAL's bug class (reflected payload, stack trace, SQL/OS error, unexpected 500, an OOB/interactsh hit, a timing delay, a redirect to an internal host) that must be PURSUED, or",
+    " (b) this response is the kind that requires consulting the offline archive (repo-extracts\\ decision-map / payloads) to pick the next payload, and the agent has not done so.",
+    "If the response is routine (a normal page, a 404, a 401 with no leak, a local file read) and no pursuit is warranted RIGHT NOW, answer exactly: OK",
+    "Otherwise answer: STEER: <one or two imperative sentences telling it the exact signal it must pursue and which archive file under repo-extracts\\ to open next>. Be specific to THIS response. Do not nag about ledger formatting here.",
+  ].join("\n")
+}
+function parseJudge(raw) {
+  const t = String(raw || "").replace(/```[\s\S]*?```/g, " ").trim()
+  const m = t.match(/STEER\s*:\s*([\s\S]+)/i)
+  if (m && m[1].trim().length >= 8) return { steer: true, directive: m[1].trim().slice(0, 900) }
+  return { steer: false, directive: "" }
+}
+
 // Outcomes that mean the session was deliberately stopped/aborted by the orchestrator or user.
 // The gate must NEVER resurrect these (root-cause #1).
 const STOPPED_OUTCOMES = new Set(["interrupted", "aborted", "cancelled", "canceled"])
@@ -264,7 +327,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -368,13 +431,7 @@ function buildFetchCtx(input) {
   const POST = (p, body) => J(base + p + dir, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) })
   // reviewer scratch session (one, reused) created lazily with the requested model
   const G = globalThis
-  async function reviewerSession(model) {
-    if (G.__gateReviewerSid) return G.__gateReviewerSid
-    const [providerID, ...rest] = String(model).split("/"); const id = rest.join("/") || providerID
-    const r = await POST("/session", { title: "__gate_reviewer", model: { id, providerID } })
-    G.__gateReviewerSid = r?.id
-    return G.__gateReviewerSid
-  }
+  const DEL = (p) => J(base + p + dir, { method: "DELETE" }).catch(() => null)
   return {
     __server: true,
     session: {
@@ -384,22 +441,28 @@ function buildFetchCtx(input) {
     },
     experimental: {
       generate: {
+        // One-shot model completion via a FRESH throwaway session per call. A reused session would
+        // accumulate prior prompts and confuse the model / mis-poll (the cause of silent "ok"s), so
+        // each judge gets a clean session, then it's deleted. Mirrors a stateless generate.text.
         text: async ({ model, prompt }) => {
-          // reviewer() may hand model as a string ("prov/id") OR an object ({providerID,modelID}); normalize.
           const mstr = (model && typeof model === "object")
             ? ((model.providerID || "") + "/" + (model.modelID || model.id || ""))
             : String(model || "")
-          const sid = await reviewerSession(mstr); if (!sid) return null
-          const before = (await GET("/api/session/" + sid + "/context"))?.data?.length || 0
-          await POST("/api/session/" + sid + "/prompt", { prompt: { text: prompt }, delivery: "queue" })
-          for (let i = 0; i < 28; i++) {
-            await new Promise((r) => setTimeout(r, 2000))
-            const items = (await GET("/api/session/" + sid + "/context"))?.data || []
-            const fresh = items.slice(before)
-            const done = fresh.filter((x) => x && x.type === "assistant" && FINAL_FINISH.has(x.finish))
-            if (done.length) return { text: textOf(done[done.length - 1]) }
-          }
-          return null
+          const [providerID, ...rest] = mstr.split("/"); const id = rest.join("/") || providerID
+          let sid = null
+          try {
+            const r = await POST("/session", { title: "__gate_judge", model: { id, providerID } })
+            sid = r?.id; if (!sid) return null
+            await POST("/api/session/" + sid + "/prompt", { prompt: { text: prompt }, delivery: "queue" })
+            for (let i = 0; i < 28; i++) {
+              await new Promise((r2) => setTimeout(r2, 2000))
+              const items = (await GET("/api/session/" + sid + "/context"))?.data || []
+              const done = items.filter((x) => x && x.type === "assistant" && FINAL_FINISH.has(x.finish))
+              if (done.length) return { text: textOf(done[done.length - 1]) }
+              if (items.some((x) => x && x.type === "assistant" && x.finish === "error")) return null
+            }
+            return null
+          } finally { if (sid) DEL("/session/" + sid) }
         },
       },
     },
@@ -430,7 +493,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v16 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v17 entry=" + (ctx && ctx.__server ? "server" : "setup") + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -475,6 +538,39 @@ async function startGate(ctx) {
           try { items = messagesOf(await rc(sid)) } catch (e) { log("ctx-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)); continue }
           if (!items.length) continue
           const st = slot(sid); st.touched = Date.now()
+          // ── PER-RESPONSE (real-time) layer ── judge the newest unjudged TARGET tool result
+          // mid-turn, so a dropped signal is caught in the moment, not after the whole turn.
+          try {
+            const rm0 = reviewModel()
+            if (rm0 && rv) {
+              const goal0 = getGoal(items)
+              const evs = extractToolEvents(items)
+              if (goal0 && evs.length) {
+                let ev = null
+                for (let i = evs.length - 1; i >= 0; i--) {
+                  const e = evs[i]; if (!e.id) continue
+                  if (e.id === st.lastJudgedToolId) break           // reached already-judged; stop
+                  if (isTargetTool(e.name, e.input, e.output)) { ev = e; break }
+                }
+                if (ev && ev.id !== st.lastJudgedToolId) {
+                  st.lastJudgedToolId = ev.id; dirty = true
+                  if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
+                    const verdict = await withTimeout(rv(rm0, buildResponseJudgePrompt(goal0, ev)), REVIEW_TIMEOUT_MS)
+                    if (verdict == null || !String(verdict).trim()) { log("resp-judge-empty", String(sid).slice(0, 14), "tool", String(ev.name), "(model slow/unavailable — no steer)") }
+                    else {
+                      const jr = parseJudge(verdict)
+                      if (jr.steer) {
+                        const r = await sendWithFallback(sp, sid, "⚡ SUBAGENT-GOAL-GATE (live): " + jr.directive, "steer")
+                        st.lastRespSteerTs = Date.now(); st.pending = true
+                        log("RESP-STEER", String(sid).slice(0, 14), "tool", String(ev.name), "via", r.via, "sent=" + r.sent)
+                        continue                                     // steered now; skip the finished-answer gate this cycle
+                      } else log("resp-ok", String(sid).slice(0, 14), "tool", String(ev.name))
+                    }
+                  }
+                }
+              }
+            }
+          } catch (e) { log("resp-judge-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)) }
           const lid = latestId(items)
           if (shouldEarlySkip(st, lid)) continue
           st.lastSeenId = lid; dirty = true
@@ -529,6 +625,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v16 ms=" + POLL_MS)
+    log("polling started v17 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
