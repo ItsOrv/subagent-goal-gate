@@ -87,18 +87,15 @@ ok(!isStopDeclaration("I ran a test and the request was stopped midway because t
 ok(decide(mk("STOPPED"), existsLoose).action === "skip", "governed child that said STOPPED → skip (no resurrect)")
 ok(decide(mk("no ledger here"), existsLoose).action === "nudge", "normal non-ledger answer → still nudge (regression)")
 
-console.log("# keep-alive: a passed subagent that idles keeps hunting until SUBAGENT-DONE")
-// valid ledger + trailing idle (dormant) and no done-marker → continue (re-wake), not silent
-ok(decide(mk(good), existsLoose).action === "continue", "passed finding + idle, no SUBAGENT-DONE → continue (keep hunting)")
-// same but with no trailing idle (still working) → plain pass, don't interrupt
-ok(decide([GOALm, { type: "assistant", id: "s", finish: "stop", content: [{ type: "text", text: good }] }], existsLoose).action === "pass", "passed finding, still working (no idle) → pass, don't interrupt")
-// SUBAGENT-DONE present → hunt complete → skip (never re-wake)
+console.log("# keep-alive: a passed subagent keeps hunting until it declares SUBAGENT-DONE")
+// a valid ledger is an acceptable finding → pass (the poll loop re-wakes a STALE pass to keep hunting)
+ok(decide(mk(good), existsLoose).action === "pass", "valid ledger → pass (finding accepted)")
+// SUBAGENT-DONE present → hunt complete → skip (gate goes silent, never re-wakes)
 ok(decide(mk(good + "\nSUBAGENT-DONE: full proof attached."), existsLoose).action === "skip", "SUBAGENT-DONE declared → skip (hunt over)")
-// plan: continue is rate-limited, and a re-posted identical ledger becomes a fresh-ledger nudge
-{ const sigc = parseLedger(good, existsLoose).sig
-  ok(plan(mk(good), { ...freshSt(), lastContinueTs: 0 }, 9e9, existsLoose).action === "continue", "plan: dormant pass → continue when cooldown elapsed")
-  ok(plan(mk(good), { ...freshSt(), lastContinueTs: 9e9 - 1000 }, 9e9, existsLoose).action === "hold", "plan: continue respects cooldown")
-  ok(plan(mk(good), { ...freshSt(), lastPassId: "OLD", lastPassSig: sigc }, 9e9, existsLoose).action === "nudge", "plan: dormant re-posted identical ledger → fresh-ledger nudge") }
+ok(decide(mk("Reentrancy proven. SUBAGENT-DONE"), existsLoose).action === "skip", "SUBAGENT-DONE without a ledger still ends the hunt")
+// keep-alive timing (the poll loop re-wakes a stale pass once per CONTINUE_MS)
+ok(_test.continueDue({ lastContinueTs: 0 }, 9e12) === true, "stale pass, cooldown elapsed → re-wake due")
+ok(_test.continueDue({ lastContinueTs: 9e12 - 1000 }, 9e12) === false, "within cooldown → not due (no spam)")
 
 console.log("# LLM reviewer layer (v14: model-written critique, gate still rule-based)")
 const { buildReviewPrompt, reviewMessage, reviewer } = _test

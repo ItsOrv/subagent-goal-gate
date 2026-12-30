@@ -291,17 +291,13 @@ function decide(items, exists = EX) {
   // Anti-laziness: a "nothing found" close is rejected unless it proves a deep search (decision-map / README / hacktricks).
   if (isGiveup(text) && !hasStrongEvidence(text, exists))
     return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — before closing, open the README / decision-map / vulnerability entry under the research archive (" + ARCH_ROOT + ") that matches THIS GOAL's bug class, apply its checks/techniques to the target, and cite the exact on-disk archive file(s) in your VAR-LEDGER. Only then may you conclude.", sig: "", goal, answer: text }
-  // Hunt is over ONLY when the subagent itself declares SUBAGENT-DONE. Until then it must keep going.
+  // Hunt is over ONLY when the subagent itself declares SUBAGENT-DONE. Until then it must keep going:
+  // a valid ledger means THIS finding is acceptable, NOT that the hunt is finished. The poll loop
+  // turns a STALE pass (an already-accepted answer with nothing new since = the subagent sitting idle)
+  // into a periodic "keep hunting" re-wake, so the SAME subagent continues for the whole run.
   if (DONE_RE.test(text)) return { action: "skip", reason: "hunt complete (SUBAGENT-DONE declared)", goal }
   const chk = checkContract(text, exists)
-  if (chk.ok) {
-    // A valid ledger means THIS finding is acceptable — not that the hunt is finished. If the subagent
-    // then goes idle without declaring SUBAGENT-DONE, re-wake it to keep hunting the GOAL (the user's
-    // core need: the SAME subagent continues for the whole run, never silently stops after one pass).
-    const dormant = items[items.length - 1] && items[items.length - 1].type === "idle"
-    if (dormant) return { action: "continue", id: ans.id, reason: "a finding passed but you went idle without SUBAGENT-DONE — keep hunting your GOAL", sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0, answer: text }
-    return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
-  }
+  if (chk.ok) return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
   return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal, answer: text }
 }
 
@@ -320,14 +316,6 @@ function plan(items, st, now, exists = EX) {
     if (now - (st.lastResumeTs || 0) < RESUME_MS) return { action: "hold", id: d.id, reason: "provider-error (resume cooldown)", goal }
     return { action: "resume", id: d.id, reason: d.reason, goal }
   }
-  // continue: a passed finding, then idle, no SUBAGENT-DONE → re-wake to keep hunting (rate-limited).
-  if (d.action === "continue") {
-    // A re-posted IDENTICAL ledger means it's stuck/lazy, not progressing — demand a fresh one instead.
-    if (d.id !== st.lastPassId && d.sig && d.sig === st.lastPassSig)
-      return { action: "nudge", id: d.id, reason: "duplicate VAR-LEDGER — produce a fresh ledger for your latest response", delivery: deliveryFor(st), sig: d.sig, goal, answer: d.answer || "" }
-    if (now - (st.lastContinueTs || 0) < CONTINUE_MS) return { action: "hold", id: d.id, reason: "continue cooldown", goal }
-    return { action: "continue", id: d.id, reason: d.reason, goal, sig: d.sig, ts: d.ts || 0 }
-  }
   if (d.action !== "nudge") return { action: d.action, reason: d.reason, goal }
   // nudge: dedup same message within cadence; back off but never go silent
   const cadence = st.nudges >= BACKOFF_AFTER ? BACKOFF_MS : RENUDGE_MS
@@ -336,6 +324,9 @@ function plan(items, st, now, exists = EX) {
   return { action: "nudge", id: d.id, reason: d.reason, delivery: deliveryFor(st), sig: "", goal, answer: d.answer || "" }
 }
 function deliveryFor(st) { return (st.nudges || 0) >= STEER_AFTER ? "steer" : "queue" }
+// Keep-alive timing: a STALE pass (already-accepted answer, nothing new since) means the subagent is
+// idle. Re-wake it no more than once per CONTINUE_MS so it keeps hunting until it declares SUBAGENT-DONE.
+function continueDue(st, now) { return (now - (st.lastContinueTs || 0)) > CONTINUE_MS }
 
 function latestId(items) { return (items && items.length) ? (items[items.length - 1].id || "") : "" }
 // Early-skip only when nothing is new AND the session is not in an unresolved-nudge state.
@@ -551,7 +542,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -975,7 +966,22 @@ async function startGate(ctx) {
               else log("reqlog-ok", String(sid).slice(0, 14), rl.reason)
             }
           }
-          if (p.action === "pass") { st.pending = false; if (st.lastPassId !== p.id) { st.lastPassId = p.id; st.lastPassSig = p.sig; st.lastPassTs = p.ts || Date.now(); st.nudges = 0; log("poll-pass", String(sid).slice(0, 14), "msg", String(p.id).slice(-6), p.reason) } continue }
+          if (p.action === "pass") {
+            st.pending = false
+            if (st.lastPassId !== p.id) {
+              // fresh acceptable finding — stay quiet, reset the keep-alive timer
+              st.lastPassId = p.id; st.lastPassSig = p.sig; st.lastPassTs = p.ts || Date.now(); st.nudges = 0; st.lastContinueTs = Date.now()
+              log("poll-pass", String(sid).slice(0, 14), "msg", String(p.id).slice(-6), p.reason)
+            } else if (continueDue(st, Date.now())) {
+              // STALE pass: same accepted answer, nothing new since → the subagent is sitting idle and
+              // has NOT declared SUBAGENT-DONE (decide would have skipped if it had). Re-wake the SAME
+              // session to keep hunting — the user must never have to resend a fresh subagent.
+              st.lastContinueTs = Date.now(); st.continues = (st.continues || 0) + 1; dirty = true
+              const r = await sendWithFallback(sp, sid, decorateNudge("▶ SUBAGENT-GOAL-GATE: that finding is logged — but the hunt is NOT over. Keep working your GOAL: find the next issue, keep mining the research folder, and stop only when you write SUBAGENT-DONE with the full proof.", st.continues, Date.now()), "queue")
+              log("CONTINUE", String(sid).slice(0, 14), "n", st.continues, "via", r.via, "sent=" + r.sent)
+            }
+            continue
+          }
           if (p.action === "hold" || p.action === "skip") { continue }
           if (p.action === "resume") {
             st.lastResumeTs = Date.now(); dirty = true
@@ -986,13 +992,6 @@ async function startGate(ctx) {
           // CONTINUE: the subagent produced a valid finding then went idle without declaring
           // SUBAGENT-DONE. Re-wake the SAME session to keep hunting (the user must never have to
           // resend a fresh subagent). A real new turn starts on a plain prompt — proven live.
-          if (p.action === "continue") {
-            st.lastContinueTs = Date.now(); st.continues = (st.continues || 0) + 1; dirty = true
-            if (p.id !== st.lastPassId) { st.lastPassId = p.id; st.lastPassSig = p.sig; st.lastPassTs = p.ts || Date.now() }
-            const r = await sendWithFallback(sp, sid, decorateNudge("▶ SUBAGENT-GOAL-GATE: that finding is logged — but the hunt is NOT over. Keep working your GOAL: look for the next finding, keep mining the research folder, and only stop when you write SUBAGENT-DONE with the full proof.", st.continues, Date.now()), "queue")
-            log("CONTINUE", String(sid).slice(0, 14), "n", st.continues, "via", r.via, "sent=" + r.sent)
-            continue
-          }
           if (p.action === "nudge") {
             st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
             let msg = NUDGE_TEXT(p.reason, p.goal), via2 = "static"
