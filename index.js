@@ -61,6 +61,11 @@ const STATE_TTL_MS = 86_400_000  // prune persisted entries untouched for a day
 // OpenCode model). Empty => static template only.
 const REVIEW_MODEL = E.SUBAGENT_GATE_REVIEW_MODEL || ""
 const REVIEW_MODEL_FILE = V32 + "\\plugin-gate.review-model"   // optional: one line "providerID/modelID" (hot, no restart)
+// Message-authoring MODE switch (hot file, operator-controlled). "llm" (default) = the LLM writes every
+// warning. "script" = use the clean static ready-made templates only, NO LLM calls — the user flips to
+// this when the model's tokens run out or the provider is flaky, and back to "llm" when it's healthy.
+// Only ONE author is ever active, so static and LLM never both warn (the conflict the user worried about).
+const MSG_MODE_FILE = V32 + "\\plugin-gate.msg-mode"
 const REVIEW_TIMEOUT_MS = Number(E.SUBAGENT_GATE_REVIEW_TIMEOUT_MS || 60_000)
 const REVIEW_ANSWER_CAP = 6000   // truncate the reviewed answer so the prompt stays small/cheap
 const LLM_BACKOFF_MS = Number(E.SUBAGENT_GATE_LLM_BACKOFF_MS || 1_200_000) // pause reviewer after a usage/rate-limit error (20 min)
@@ -75,6 +80,10 @@ function stopped() { try { return existsSync(fsp(STOP_FILE)) } catch { return fa
 function reviewModel() {
   try { const s = readFileSync(fsp(REVIEW_MODEL_FILE), "utf8").split(/\r?\n/).map(x => x.trim()).find(x => x && !x.startsWith("#")); if (s) return s } catch {}
   return REVIEW_MODEL
+}
+// "script" => force static templates, skip the LLM entirely. Anything else (incl. missing file) => "llm".
+function scriptMode() {
+  try { const s = readFileSync(fsp(MSG_MODE_FILE), "utf8").split(/\r?\n/).map(x => x.trim().toLowerCase()).find(x => x && !x.startsWith("#")); return s === "script" || s === "static" } catch { return false }
 }
 
 // ── pure helpers (exported for tests) ───────────────────────────────────────
@@ -811,7 +820,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v33 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v34 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -912,7 +921,7 @@ async function startGate(ctx) {
                 // Cap folder re-search pushes at ARCHIVE_PUSH_CAP: after that many with no result, accept
                 // that it may genuinely have nothing applicable and stop nagging (no dead-end loop).
                 const archiveBlind = archiveBlindDue(stale, st)
-                const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL && !llmBackedOff())
+                const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL && !llmBackedOff() && !scriptMode())
                 if (det.signal || archiveBlind || canJudge) {
                   st.lastJudgedToolId = newestId; dirty = true   // whole batch marked seen
                   if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
@@ -1009,7 +1018,8 @@ async function startGate(ctx) {
             st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
             let msg = NUDGE_TEXT(p.reason, p.goal), via2 = "static"
             const rm = reviewModel()
-            if (rm && rv && llmCalls < LLM_PER_POLL && !llmBackedOff()) {
+            if (scriptMode()) { via2 = "static(script-mode)" }
+            else if (rm && rv && llmCalls < LLM_PER_POLL && !llmBackedOff()) {
               try {
                 llmCalls++
                 const critique = await withTimeout(rv(rm, buildReviewPrompt(p.goal, p.answer, p.reason)), REVIEW_TIMEOUT_MS)
@@ -1044,6 +1054,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v33 ms=" + POLL_MS)
+    log("polling started v34 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
