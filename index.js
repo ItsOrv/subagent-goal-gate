@@ -41,6 +41,10 @@ function mentionsArchive(s) { const t = String(s || "").toLowerCase().replace(/\
 const POLL_MS = 20_000
 const RENUDGE_MS = 120_000       // re-nudge an unresolved session no faster than this
 const RESUME_MS = 180_000        // gentle "continue" to a provider-errored subagent, at most this often
+const CONTINUE_MS = 120_000      // re-wake a PASSED-but-idle subagent to keep hunting, at most this often
+// Completion marker: the ONLY way a subagent ends the hunt. Until it writes this (or the orchestrator
+// stops it), an idle subagent is re-woken to keep going — a pass on one finding is NOT "done".
+const DONE_RE = /\bSUBAGENT-DONE\b/i
 const BACKOFF_AFTER = 6          // after this many unresolved nudges, slow down (never fully silent)
 const BACKOFF_MS = 600_000
 const STEER_AFTER = 2            // after this many ignored nudges, escalate delivery queue -> steer (wake idle)
@@ -112,10 +116,21 @@ function underArchive(full) {
 // is the anti-gaming guarantee (a made-up path can't pass; a target-code path isn't "archive").
 function collectArchivePaths(text, exists = EX) {
   const found = new Set()
-  for (const raw of String(text || "").split(/[\s|]+/)) {
-    if (raw.length < 6 || !/[\\/]/.test(raw)) continue
-    for (const full of resolveArchiveCandidates(raw)) {
-      if (full.length > 20 && exists(full) && underArchive(full)) { found.add(fsp(full).toLowerCase().replace(/\\/g, "/")); break }
+  // Split on cell/line/code boundaries only — NOT on spaces, because real archive paths contain
+  // spaces (PayloadsAllTheThings "XSS Injection/README.md"). Within a cell, peel leading words so a
+  // path with a prose prefix ("note: <path>") still resolves.
+  for (const seg0 of String(text || "").split(/[|\r\n`]+/)) {
+    let seg = seg0.trim()
+    let guard = 0
+    while (seg && /[\\/]/.test(seg) && guard++ < 12) {
+      let hit = false
+      for (const full of resolveArchiveCandidates(seg)) {
+        if (full.length > 20 && exists(full) && underArchive(full)) { found.add(fsp(full).toLowerCase().replace(/\\/g, "/")); hit = true; break }
+      }
+      if (hit) break
+      const sp = seg.indexOf(" ")
+      if (sp < 0) break
+      seg = seg.slice(sp + 1).trim()   // drop leading word, retry (handles "note:"/"see" prefixes)
     }
   }
   return found
@@ -276,8 +291,17 @@ function decide(items, exists = EX) {
   // Anti-laziness: a "nothing found" close is rejected unless it proves a deep search (decision-map / README / hacktricks).
   if (isGiveup(text) && !hasStrongEvidence(text, exists))
     return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — before closing, open the README / decision-map / vulnerability entry under the research archive (" + ARCH_ROOT + ") that matches THIS GOAL's bug class, apply its checks/techniques to the target, and cite the exact on-disk archive file(s) in your VAR-LEDGER. Only then may you conclude.", sig: "", goal, answer: text }
+  // Hunt is over ONLY when the subagent itself declares SUBAGENT-DONE. Until then it must keep going.
+  if (DONE_RE.test(text)) return { action: "skip", reason: "hunt complete (SUBAGENT-DONE declared)", goal }
   const chk = checkContract(text, exists)
-  if (chk.ok) return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
+  if (chk.ok) {
+    // A valid ledger means THIS finding is acceptable — not that the hunt is finished. If the subagent
+    // then goes idle without declaring SUBAGENT-DONE, re-wake it to keep hunting the GOAL (the user's
+    // core need: the SAME subagent continues for the whole run, never silently stops after one pass).
+    const dormant = items[items.length - 1] && items[items.length - 1].type === "idle"
+    if (dormant) return { action: "continue", id: ans.id, reason: "a finding passed but you went idle without SUBAGENT-DONE — keep hunting your GOAL", sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0, answer: text }
+    return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
+  }
   return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal, answer: text }
 }
 
@@ -295,6 +319,14 @@ function plan(items, st, now, exists = EX) {
   if (d.action === "resume") {
     if (now - (st.lastResumeTs || 0) < RESUME_MS) return { action: "hold", id: d.id, reason: "provider-error (resume cooldown)", goal }
     return { action: "resume", id: d.id, reason: d.reason, goal }
+  }
+  // continue: a passed finding, then idle, no SUBAGENT-DONE → re-wake to keep hunting (rate-limited).
+  if (d.action === "continue") {
+    // A re-posted IDENTICAL ledger means it's stuck/lazy, not progressing — demand a fresh one instead.
+    if (d.id !== st.lastPassId && d.sig && d.sig === st.lastPassSig)
+      return { action: "nudge", id: d.id, reason: "duplicate VAR-LEDGER — produce a fresh ledger for your latest response", delivery: deliveryFor(st), sig: d.sig, goal, answer: d.answer || "" }
+    if (now - (st.lastContinueTs || 0) < CONTINUE_MS) return { action: "hold", id: d.id, reason: "continue cooldown", goal }
+    return { action: "continue", id: d.id, reason: d.reason, goal, sig: d.sig, ts: d.ts || 0 }
   }
   if (d.action !== "nudge") return { action: d.action, reason: d.reason, goal }
   // nudge: dedup same message within cadence; back off but never go silent
@@ -781,7 +813,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v30 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v31 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -926,8 +958,12 @@ async function startGate(ctx) {
             }
           } catch (e) { log("resp-judge-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)) }
           const lid = latestId(items)
-          if (shouldEarlySkip(st, lid)) continue
-          st.lastSeenId = lid; dirty = true
+          // Early-skip unchanged sessions to save work — BUT force a full re-evaluation at least every
+          // CONTINUE_MS even when nothing changed, so a PASSED-then-idle subagent is re-woken to keep
+          // hunting (otherwise early-skip would leave it asleep forever — the exact bug the user hit).
+          const keepAliveDue = (Date.now() - (st.lastFullEvalTs || 0)) > CONTINUE_MS
+          if (shouldEarlySkip(st, lid) && !keepAliveDue) continue
+          st.lastSeenId = lid; st.lastFullEvalTs = Date.now(); dirty = true
           let p = plan(items, st, Date.now(), EX)
           // Per-request layer: if the agent wired archlog.py, the message-level pass must also be backed
           // by at least one archive-referenced target request since the previous answer.
@@ -945,6 +981,16 @@ async function startGate(ctx) {
             st.lastResumeTs = Date.now(); dirty = true
             const r = await sendWithFallback(sp, sid, decorateNudge("↻ SUBAGENT-GOAL-GATE: your last turn hit a provider/capacity error — not a problem. Retry the same step and keep pursuing your GOAL; consult the archive as you go. Do not abandon the hunt.", (st.nudges || 0) + 1, Date.now()), "queue")
             log("RESUME", String(sid).slice(0, 14), "via", r.via, "sent=" + r.sent)
+            continue
+          }
+          // CONTINUE: the subagent produced a valid finding then went idle without declaring
+          // SUBAGENT-DONE. Re-wake the SAME session to keep hunting (the user must never have to
+          // resend a fresh subagent). A real new turn starts on a plain prompt — proven live.
+          if (p.action === "continue") {
+            st.lastContinueTs = Date.now(); st.continues = (st.continues || 0) + 1; dirty = true
+            if (p.id !== st.lastPassId) { st.lastPassId = p.id; st.lastPassSig = p.sig; st.lastPassTs = p.ts || Date.now() }
+            const r = await sendWithFallback(sp, sid, decorateNudge("▶ SUBAGENT-GOAL-GATE: that finding is logged — but the hunt is NOT over. Keep working your GOAL: look for the next finding, keep mining the research folder, and only stop when you write SUBAGENT-DONE with the full proof.", st.continues, Date.now()), "queue")
+            log("CONTINUE", String(sid).slice(0, 14), "n", st.continues, "via", r.via, "sent=" + r.sent)
             continue
           }
           if (p.action === "nudge") {
@@ -986,6 +1032,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v30 ms=" + POLL_MS)
+    log("polling started v31 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
