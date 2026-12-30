@@ -186,5 +186,26 @@ ok(decorateNudge("⚡ SUBAGENT-GOAL-GATE (live): go", 3, 5).startsWith("⚡"), "
 ok(reviewerApiName({ experimental:{generate:{text:()=>{}}} }) === "experimental.generate.text", "detects experimental.generate.text")
 ok(reviewerApiName({}) === "none", "reports none when no generation api")
 
+console.log("# v23 deterministic archive-reference enforcement (force folder consultation)")
+const { isArchiveRead, archiveStaleness, buildArchiveDirective } = _test
+ok(isArchiveRead("bash", {command:"grep -r payload 'C:\\\\bug bounty\\\\security-archive-complete-2026-12-20\\\\repo-extracts'"}) === true, "grep over repo-extracts = archive read")
+ok(isArchiveRead("read", {path:"C:\\\\x\\\\repo-extracts\\\\playbooks\\\\xss-decision-map.md"}) === true, "reading a repo-extracts file = archive read")
+ok(isArchiveRead("bash", {command:"curl http://t/?u=repo-extracts"}) === false, "a curl that merely mentions repo-extracts is NOT an archive read")
+ok(isArchiveRead("bash", {command:"ls /tmp"}) === false, "unrelated local command = not archive read")
+// staleness: 4 target curls, no archive read → blind
+const blindEvs = [1,2,3,4].map(i=>({name:"bash",input:{command:`curl http://t/?q=${i}`},output:"HTTP/1.1 200 OK"}))
+ok(archiveStaleness(blindEvs).targetsSinceArchive === 4, "4 target reqs, 0 archive reads → targetsSinceArchive=4")
+ok(archiveStaleness(blindEvs).everTouched === false, "everTouched false when archive never read")
+// an archive read resets the counter
+const mixed = [
+  {name:"bash",input:{command:"curl http://t/?q=1"},output:"HTTP/1.1 200 OK"},
+  {name:"bash",input:{command:"grep xss repo-extracts/playbooks/xss-decision-map.md"},output:"payload: <svg onload>"},
+  {name:"bash",input:{command:"curl http://t/?q=2"},output:"HTTP/1.1 200 OK"},
+]
+ok(archiveStaleness(mixed).targetsSinceArchive === 1, "archive read resets staleness (1 target after it)")
+ok(archiveStaleness(mixed).everTouched === true, "everTouched true after an archive read")
+ok(/decision-map/.test(buildArchiveDirective("prove SSRF", 5)) && /ssrf/.test(buildArchiveDirective("prove SSRF",5)), "archive directive is class-aware (ssrf) and names decision-map")
+ok(/PDF/i.test(buildArchiveDirective("prove XSS", 3)), "archive directive reminds about PDFs")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

@@ -249,6 +249,7 @@ function checkRequestLog(entries, sinceMs, exists = EX) {
 // got a signal it is ignoring OR failed to consult the archive for THIS response — and only then
 // steers it. Silent otherwise (no mid-work spam).
 const RESP_COOLDOWN_MS = 30_000          // min gap between per-response steers to one session
+const ARCHIVE_STALE_LIMIT = 3            // target requests with ZERO archive reads before a forced steer
 const TOOL_OUT_CAP = 2500                // truncate a tool output fed to the judge
 // Stringify a tool part's output/content (shape varies: string | {text} | array of parts).
 function toolTextOf(x) {
@@ -293,6 +294,31 @@ function isTargetTool(name, input, output) {
   const blob = (String(name || "") + " " + inStr + " " + String(output || "")).slice(0, 4000)
   if (TARGET_NAME_RE.test(String(name || "")) && TARGET_TOOL_RE.test(blob)) return true
   return /HTTP\/\d|\bset-cookie\b|<html|<!doctype|\b\d{3}\s+(OK|Found|Moved|Internal Server Error|Not Found|Forbidden)\b/i.test(String(output || "").slice(0, 4000))
+}
+// Did this tool call READ the offline archive (a grep/cat/read/find over repo-extracts / the
+// archive root, or any file path under it)? This is how we deterministically know the subagent
+// actually consulted the research folder rather than just claiming to. Pure.
+function isArchiveRead(name, input) {
+  const inStr = JSON.stringify(input || {})
+  if (!/repo-extracts|security-archive-complete-2026-12-20/i.test(inStr)) return false
+  if (/https?:\/\/|\bcurl\b|\bwget\b/i.test(inStr)) return false   // fetching over network ≠ reading the local archive
+  return true
+}
+// Pure: measure how "blind" the subagent is running — how many TARGET requests it has fired since
+// it last consulted the archive. The user's core complaint: agents hammer the target for dozens of
+// requests without ever opening the folder. Returns {targetsSinceArchive, everTouched}.
+function archiveStaleness(events) {
+  let targetsSinceArchive = 0, everTouched = false, sawArchiveAfterTarget = true
+  for (const e of (events || [])) {
+    if (isArchiveRead(e.name, e.input)) { everTouched = true; targetsSinceArchive = 0 }
+    else if (isTargetTool(e.name, e.input, e.output)) { targetsSinceArchive++ }
+  }
+  return { targetsSinceArchive, everTouched }
+}
+function buildArchiveDirective(goal, n) {
+  const g = String(goal || "").toLowerCase()
+  const cls = /ssrf/.test(g) ? "ssrf" : /rce|command|injection|deserial/.test(g) ? "rce" : /sqli|sql/.test(g) ? "sqli" : "xss"
+  return "You have fired " + n + " requests at the target WITHOUT once opening the offline research archive. That archive is NOT information about the target — it is the payload/technique library you MUST mine. Stop probing blindly: open repo-extracts\\playbooks\\" + cls + "-decision-map.md and the matching PayloadsAllTheThings\\...\\README.md (PDFs too — extract their text), pick concrete payloads from there, and cite the exact file path in your VAR-LEDGER before your next target request."
 }
 // Pure: the per-response judge prompt. The model returns one line: "OK" or "STEER: <directive>".
 function buildResponseJudgePrompt(goal, ev) {
@@ -401,7 +427,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -609,7 +635,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v22 entry=" + (ctx && ctx.__server ? "server" : "setup") + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v23 entry=" + (ctx && ctx.__server ? "server" : "setup") + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -688,8 +714,10 @@ async function startGate(ctx) {
                 // Deterministic scan over EVERY new target (free, no model) — pick the first with a signal.
                 let ev = newTargets[newTargets.length - 1], det = { signal: false }
                 for (const e of newTargets) { const d = detectStrongSignal(e, goal0); if (d.signal) { ev = e; det = d; break } }
+                const stale = archiveStaleness(evs)
+                const archiveBlind = stale.targetsSinceArchive >= ARCHIVE_STALE_LIMIT
                 const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL)
-                if (det.signal || canJudge) {
+                if (det.signal || archiveBlind || canJudge) {
                   st.lastJudgedToolId = newestId; dirty = true   // whole batch marked seen
                   if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
                     if (det.signal) {
@@ -701,6 +729,16 @@ async function startGate(ctx) {
                       const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live · signal:" + det.kind + "): " + directive, st.respSteers, Date.now()), "steer")
                       st.lastRespSteerTs = Date.now(); st.pending = true
                       log("RESP-STEER", String(sid).slice(0, 14), "kind", det.kind, "detail", String(det.detail || "").slice(0, 30), "via", r.via, "sent=" + r.sent)
+                      continue
+                    } else if (archiveBlind) {
+                      // DETERMINISTIC: the subagent is probing the target without ever consulting the
+                      // archive. Force it to the folder — no dependence on the model's judgment.
+                      let directive = buildArchiveDirective(goal0, stale.targetsSinceArchive)
+                      if (canJudge) { llmCalls++; try { const v = await withTimeout(rv(rm0, buildSignalDirectivePrompt(goal0, ev, { kind: "archive-blind", detail: stale.targetsSinceArchive + " target requests, 0 archive reads" })), REVIEW_TIMEOUT_MS); const jr = parseJudge(v); if (jr.steer && jr.directive) directive = jr.directive } catch {} }
+                      st.respSteers = (st.respSteers || 0) + 1
+                      const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live · archive-blind): " + directive, st.respSteers, Date.now()), "steer")
+                      st.lastRespSteerTs = Date.now(); st.pending = true
+                      log("RESP-STEER", String(sid).slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "via", r.via, "sent=" + r.sent)
                       continue
                     } else {
                       // No blatant signal → ask the model whether a subtler pursuit is warranted.
@@ -778,6 +816,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v22 ms=" + POLL_MS)
+    log("polling started v23 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
