@@ -1,5 +1,5 @@
 import { _test } from "../index.js"
-const { parseLedger, checkContract, decide, plan, getGoal, isGiveup, hasStrongEvidence, sendWithFallback, shouldEarlySkip, checkRequestLog } = _test
+const { parseLedger, checkContract, decide, plan, getGoal, isGiveup, sendWithFallback, shouldEarlySkip, checkRequestLog } = _test
 
 let pass = 0, fail = 0
 const ok = (c, m) => { if (c) { pass++; console.log("  PASS", m) } else { fail++; console.log("  FAIL", m) } }
@@ -92,7 +92,10 @@ console.log("# keep-alive: a passed subagent keeps hunting until it declares SUB
 ok(decide(mk(good), existsLoose).action === "pass", "valid ledger → pass (finding accepted)")
 // SUBAGENT-DONE present → hunt complete → skip (gate goes silent, never re-wakes)
 ok(decide(mk(good + "\nSUBAGENT-DONE: full proof attached."), existsLoose).action === "skip", "SUBAGENT-DONE declared → skip (hunt over)")
-ok(decide(mk("Reentrancy proven. SUBAGENT-DONE"), existsLoose).action === "skip", "SUBAGENT-DONE without a ledger still ends the hunt")
+ok(decide(mk("Reentrancy proven. SUBAGENT-DONE"), existsLoose).action === "skip", "positive SUBAGENT-DONE (bug proven) ends the hunt")
+// the user's hard rule: a "no bug" conclusion may NOT end the hunt, even with SUBAGENT-DONE + a ledger
+ok(decide(mk("No exploitable reentrancy bug was found.\n" + good + "\nSUBAGENT-DONE"), existsLoose).action === "nudge", "negative conclusion + SUBAGENT-DONE → nudge (keep hunting, must not quit)")
+ok(decide(mk("No exploitable reentrancy bug was found.\n" + good), existsLoose).action === "nudge", "negative conclusion + valid ledger → still nudge (can't quit on 'clean target')")
 // keep-alive timing (the poll loop re-wakes a stale pass once per CONTINUE_MS)
 ok(_test.continueDue({ lastContinueTs: 0 }, 9e12) === true, "stale pass, cooldown elapsed → re-wake due")
 ok(_test.continueDue({ lastContinueTs: 9e12 - 1000 }, 9e12) === false, "within cooldown → not due (no spam)")

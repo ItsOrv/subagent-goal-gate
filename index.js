@@ -245,13 +245,6 @@ function isStopDeclaration(text) {
   const firstLine = t.split(/\r?\n/)[0].trim()
   return firstLine.length <= 60 && /^(STOPPED|SUBAGENT-STOPPED|HALTED|STANDING DOWN)\b/i.test(firstLine)
 }
-// Did the answer actually CONSULT the archive before closing — i.e. cite at least one real file that
-// exists under the archive? Domain-agnostic: a web decision-map/README OR a Solidity vulnerability
-// entry both count. This unblocks the dead-end where a legitimately-researched "nothing found" could
-// never close because the old check only accepted web-pentest paths.
-function hasStrongEvidence(text, exists = EX) {
-  return collectArchivePaths(text, exists).size >= 1
-}
 
 // Robust delivery: try the chosen mode; if it throws (e.g. steer on a non-running turn), fall back to queue.
 async function sendWithFallback(sp, sid, text, delivery) {
@@ -288,14 +281,16 @@ function decide(items, exists = EX) {
   // declaring a stop (graceful, so outcome stays "succeeded" and the interrupted-outcome guard misses it),
   // DO NOT nudge/resurrect it. Matches a short stop declaration, not prose that merely contains the word.
   if (isStopDeclaration(text)) return { action: "skip", reason: "session stopped by orchestrator (stop declaration)", goal }
-  // Anti-laziness: a "nothing found" close is rejected unless it proves a deep search (decision-map / README / hacktricks).
-  if (isGiveup(text) && !hasStrongEvidence(text, exists))
-    return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — before closing, open the README / decision-map / vulnerability entry under the research archive (" + ARCH_ROOT + ") that matches THIS GOAL's bug class, apply its checks/techniques to the target, and cite the exact on-disk archive file(s) in your VAR-LEDGER. Only then may you conclude.", sig: "", goal, answer: text }
-  // Hunt is over ONLY when the subagent itself declares SUBAGENT-DONE. Until then it must keep going:
-  // a valid ledger means THIS finding is acceptable, NOT that the hunt is finished. The poll loop
-  // turns a STALE pass (an already-accepted answer with nothing new since = the subagent sitting idle)
-  // into a periodic "keep hunting" re-wake, so the SAME subagent continues for the whole run.
-  if (DONE_RE.test(text)) return { action: "skip", reason: "hunt complete (SUBAGENT-DONE declared)", goal }
+  // A subagent may STOP ONLY when it has actually FOUND & PROVEN a bug, or the operator stops it — never
+  // on a "nothing found" conclusion, however well-researched. A negative close (even with SUBAGENT-DONE
+  // and a tidy ledger) is treated as a non-terminal give-up: keep hunting. This is the user's hard rule
+  // — the subagents are not allowed to quit a live bug-bounty target by declaring the target clean.
+  if (isGiveup(text))
+    return { action: "nudge", id: ans.id, reason: "a 'no bug / nothing exploitable' conclusion is NOT accepted and does NOT end the hunt — you may not stop until you FIND and PROVE a concrete vulnerability. Take the lead you already noticed (e.g. the CEI / external-call ordering you flagged as 'latent') and actually build the exploit: mine the research archive for the exact technique, write a PoC that triggers it, and record the observed proof. Keep going.", sig: "", goal, answer: text }
+  // Hunt is over ONLY when the subagent declares SUBAGENT-DONE on a POSITIVE finding (reached here means
+  // the answer is NOT a give-up). A valid ledger without SUBAGENT-DONE is an accepted finding, not the
+  // end — the poll loop re-wakes a STALE pass so the SAME subagent keeps hunting until it declares done.
+  if (DONE_RE.test(text)) return { action: "skip", reason: "hunt complete (bug found + SUBAGENT-DONE declared)", goal }
   const chk = checkContract(text, exists)
   if (chk.ok) return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
   return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal, answer: text }
@@ -542,7 +537,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -804,7 +799,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v31 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v32 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -1031,6 +1026,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v31 ms=" + POLL_MS)
+    log("polling started v32 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
