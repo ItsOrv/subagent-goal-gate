@@ -107,11 +107,23 @@ let got = null
 const rvFake = reviewer({ experimental: { generate: { text: async (a) => { got = a; return "CRITIQUE-OK" } } } })
 ok(typeof rvFake === "function", "generate.text present → adapter function")
 ok((await rvFake("prov/model-x", "PROMPT")) === "CRITIQUE-OK", "adapter returns the model text")
-ok(got && got.model && got.model.providerID === "prov" && got.model.modelID === "model-x", "adapter splits provider/model id")
+ok(got && got.providerID === "prov" && got.modelID === "model-x", "adapter splits provider/model id (top-level shape first)")
 const rvThrow = reviewer({ experimental: { generate: { text: async () => { throw new Error("boom") } } } })
 ok((await rvThrow("p/m", "x")) === null, "adapter swallows throws → null (graceful fallback)")
 const rvEmpty = reviewer({ generate: { text: async () => ({ text: "" }) } })
 ok((await rvEmpty("p/m", "x")) === null, "adapter: empty text across shapes → null")
+// quota-aware backoff: a usage/rate-limit error pauses the reviewer; a plain error does not.
+globalThis.__gateLlmBackoffUntil = 0
+const rvQuota = reviewer({ generate: { text: async () => { throw new Error("Free usage limit reached") } } })
+await rvQuota("p/m", "x")
+ok(_test.llmBackedOff() === true, "quota error → reviewer backs off")
+globalThis.__gateLlmBackoffUntil = 0
+await rvThrow("p/m", "x")
+ok(_test.llmBackedOff() === false, "non-quota error → no backoff")
+const rvOk = reviewer({ generate: { text: async () => ({ text: "a real critique that is long enough to pass" }) } })
+globalThis.__gateLlmBackoffUntil = Date.now() + 999999
+await rvOk("p/m", "x")
+ok(_test.llmBackedOff() === false, "successful call clears backoff")
 
 console.log("# per-response real-time layer (v17: mid-turn signal catch)")
 const { extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge } = _test
@@ -238,6 +250,14 @@ ok(plan(errTurn, { lastResumeTs: 1_000_000 }, 1_000_000 + 60_000, existsLoose).a
 ok(plan(errTurn, { lastResumeTs: 1_000_000 }, 1_000_000 + 200_000, existsLoose).action === "resume", "resume again after cooldown")
 const errThenUser = [GG, { type:"assistant", id:"e1", finish:"error", error:{m:1}, content:[{type:"text",text:""}] }, { type:"user", id:"u2", text:"continue" }, { type:"assistant", id:"a2", finish:"stop", content:[{type:"text",text:"no ledger"}] }]
 ok(decide(errThenUser, existsLoose).action === "nudge", "error followed by a real finished answer → still nudges (guard is only for a trailing error)")
+
+console.log("# v27 reasoning fallback + archive-neutral static nudge")
+const { asstReasoning } = _test
+ok(asstReasoning({reasoning:"the answer is X"}) === "the answer is X", "reasoning string captured")
+ok(asstReasoning({content:[{type:"reasoning",text:"a"},{type:"reasoning",text:"b"}]}) === "a\nb", "reasoning parts captured")
+ok(asstReasoning({content:[{type:"text",text:"hi"}]}) === "", "non-reasoning content → empty (text handled elsewhere)")
+// static nudge no longer hardcodes repo-extracts (reviewMessage("") falls back to NUDGE_TEXT)
+ok(!/repo-extracts/.test(reviewMessage("", "missing", "find reentrancy").text), "static nudge is archive-neutral (no hardcoded repo-extracts)")
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

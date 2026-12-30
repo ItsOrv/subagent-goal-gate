@@ -47,6 +47,7 @@ const REVIEW_MODEL = E.SUBAGENT_GATE_REVIEW_MODEL || ""
 const REVIEW_MODEL_FILE = V32 + "\\plugin-gate.review-model"   // optional: one line "providerID/modelID" (hot, no restart)
 const REVIEW_TIMEOUT_MS = Number(E.SUBAGENT_GATE_REVIEW_TIMEOUT_MS || 60_000)
 const REVIEW_ANSWER_CAP = 6000   // truncate the reviewed answer so the prompt stays small/cheap
+const LLM_BACKOFF_MS = Number(E.SUBAGENT_GATE_LLM_BACKOFF_MS || 1_200_000) // pause reviewer after a usage/rate-limit error (20 min)
 const FINAL_FINISH = new Set(["stop", "end_turn", "length", "content-filter"])
 // "give-up" language a lazy subagent uses to close a turn without really searching the archive.
 const GIVEUP_RE = /\b(no|not|nothing|none|couldn'?t|could not|unable to)\b[^.\n]{0,45}\b(found|find|match|matching|relevant|suitable|applicable|appropriate|exist|exists|available|payload|script|technique|vector|gadget)\b|not (found|present|available) in (the )?(archive|folder|repo-extracts|offline)/i
@@ -70,6 +71,16 @@ function textOf(m) {
   let out = ""
   if (Array.isArray(m.content)) for (const c of m.content) if (c && c.type === "text" && typeof c.text === "string") out += c.text + "\n"
   return out
+}
+// Thinking models (e.g. free DeepSeek flash) sometimes return ONLY a reasoning stream and leave the
+// final answer text empty on short prompts. For the REVIEWER (not the subagent) we accept reasoning
+// as a fallback so a valid critique isn't discarded as "empty" → unnecessary static fallback.
+function asstReasoning(m) {
+  if (!m) return ""
+  if (typeof m.reasoning === "string") return m.reasoning
+  let out = ""
+  if (Array.isArray(m.content)) for (const c of m.content) if (c && (c.type === "reasoning" || c.type === "thinking") && typeof c.text === "string") out += c.text + "\n"
+  return out.trim()
 }
 
 function norm(p) { return p.replace(/\//g, "\\").replace(/[",;:)\]*`]+$/, "").trim() }
@@ -475,7 +486,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -505,11 +516,11 @@ function sessionLister(ctx) {
 const NUDGE_TEXT = (fail, goal) =>
   "❌ SUBAGENT-GOAL-GATE rejected your last turn: " + fail + "\n" +
   (goal ? "YOUR GOAL: " + goal + "\n" : "") +
-  "Do NOT stop. For your last server response, append a VAR-LEDGER table row per controllable variable — each with the EXACT archive file you opened " +
-  "under the archive repo-extracts\\... (a real path), the grep/read result, the payload you fired, and — critically — the OBSERVATION CHANNEL where the signal was seen " +
-  "(response diff / OOB callback (webhook,DNS,interactsh) / secondary sink (stored,log,email) / timing / pending if a blind payload is planted but not yet observed). " +
-  "A missing-change direct response is NOT proof of absence for blind SSRF/XSS/RCE. " +
-  "Never close by claiming 'nothing found' without first opening the class decision-map and README. " +
+  "Do NOT stop. For your last finding, append a VAR-LEDGER table row per controllable variable/input — each citing the EXACT research-archive file you opened " +
+  "(" + ARCH_ROOT + " — a real path on disk), the grep/read result, the payload or test you ran, and — critically — the OBSERVATION CHANNEL where the signal was seen " +
+  "(response diff / OOB callback (webhook,DNS,interactsh) / secondary sink (stored,log,email) / timing / pending if a payload is planted but not yet observed). " +
+  "A missing-change direct response is NOT proof of absence for a blind bug. " +
+  "Never close by claiming 'nothing found' without first opening the relevant decision-map / README in the archive. " +
   "Continue your GOAL; stop only when truly done, then write SUBAGENT-DONE and the proof."
 
 // ── anti-habituation decorator ──────────────────────────────────────────────
@@ -555,9 +566,9 @@ function buildReviewPrompt(goal, answer, fail) {
     "",
     "Write a critique of 2-4 short sentences, addressed to the sub-agent as 'you', that:",
     "1) names the SPECIFIC thing missing in THIS answer (quote its own words/variables where possible),",
-    "2) gives the exact next action — which archive file under repo-extracts\\ to open (playbooks/<class>-decision-map.md and the matching PayloadsAllTheThings/<class>/README.md), and which OBSERVATION CHANNEL (response diff / OOB callback / secondary sink / timing / pending) is required for this bug class,",
+    "2) gives the exact next action — which research-archive file to open (the class decision-map / README / vulnerability entry that fits this GOAL), and which OBSERVATION CHANNEL (response diff / OOB callback / secondary sink / timing / pending) is required for this bug class,",
     "3) insists it must emit/repair the VAR-LEDGER table (one row per controllable variable, each citing a real archive path and its observation channel) and must NOT stop until the GOAL is proven.",
-    "Be concrete and vary your wording from any prior nudge. No preamble, no headings, no markdown fences — just the critique text. Never tell it the bug is absent.",
+    "Answer DIRECTLY with the critique only. Do NOT think out loud, no preamble, no headings, no markdown fences, no reasoning section — just the critique text itself. Vary your wording from any prior nudge. Never tell it the bug is absent.",
   ].join("\n")
 }
 
@@ -571,28 +582,44 @@ function reviewerApiName(ctx) {
 }
 // Adapter: find OpenCode's text-generation API for the reviewer. Returns async (model, prompt)=>string, or null.
 function reviewer(ctx) {
+  const G = globalThis
   const gt = ctx?.experimental?.generate?.text || ctx?.client?.experimental?.generate?.text
     || ctx?.generate?.text || ctx?.client?.generate?.text
   if (typeof gt !== "function") return null
   return async (model, prompt) => {
     const [providerID, ...rest] = String(model).split("/")
     const modelID = rest.join("/")
-    // try the object-model shape first, then a few common fallbacks; any throw -> null (caller falls back)
+    // Arg shape differs by opencode version. Verified on v2.6.7: top-level {providerID, modelID,
+    // prompt} is the one that actually reaches the model; the {model:{...}} / string-model shapes
+    // are rejected by v2 validation. Keep the working shape FIRST, others as cross-version fallbacks.
     const attempts = [
+      { providerID, modelID, prompt },
       { model: { providerID, modelID }, prompt },
       { model, prompt },
-      { providerID, modelID, prompt },
     ]
-    for (const args of attempts) {
+    const QUOTA_RE = /usage limit|capacity|rate.?limit|too many request|quota|exhaust|\b429\b/i
+    for (let ai = 0; ai < attempts.length; ai++) {
+      const args = attempts[ai]
       try {
         const r = await gt(args)
-        const t = (typeof r === "string") ? r : (r?.text || r?.data?.text || r?.output || r?.content || "")
-        if (t && String(t).trim()) return String(t).trim()
-      } catch { /* try next shape */ }
+        const t = (typeof r === "string") ? r : (r?.text || r?.data?.text || r?.output || r?.content
+          || r?.reasoning || r?.data?.reasoning
+          || (Array.isArray(r?.content) ? r.content.map(c => (c && (c.text || c.reasoning)) || "").join("\n") : "")
+          || "")   // reasoning fallback for thinking models that leave text empty
+        if (t && String(t).trim()) { G.__gateLlmBackoffUntil = 0; return String(t).trim() }
+      } catch (e) {
+        // Free/rate-limited reviewer models return a usage/capacity error. Don't hammer them
+        // every poll (wastes quota and spams the log) — back off and let the deterministic static
+        // fallback carry the gate until the quota recovers. Shape-validation errors don't back off.
+        const em = String((e && (e.message || e)) || "")
+        if (QUOTA_RE.test(em)) { G.__gateLlmBackoffUntil = Date.now() + LLM_BACKOFF_MS; break }
+      }
     }
     return null
   }
 }
+// True while the reviewer model is in usage/rate-limit backoff — poll loop skips LLM calls then.
+function llmBackedOff() { return Date.now() < (globalThis.__gateLlmBackoffUntil || 0) }
 function withTimeout(p, ms) { return Promise.race([p, new Promise((res) => setTimeout(() => res(null), ms))]) }
 // Sanitize the model's critique into a deliverable nudge. Returns {text, usedLlm}: usedLlm is
 // false when the critique was empty/too short and we fell back to the static template — so the
@@ -648,7 +675,7 @@ function buildFetchCtx(input) {
               await new Promise((r2) => setTimeout(r2, 2000))
               const items = (await GET("/api/session/" + sid + "/context"))?.data || []
               const done = items.filter((x) => x && x.type === "assistant" && FINAL_FINISH.has(x.finish))
-              if (done.length) return { text: textOf(done[done.length - 1]) }
+              if (done.length) { const m = done[done.length - 1]; return { text: textOf(m) || asstReasoning(m) } }
               if (items.some((x) => x && x.type === "assistant" && x.finish === "error")) return null
             }
             return null
@@ -712,7 +739,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v26 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v28 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -807,7 +834,7 @@ async function startGate(ctx) {
                 for (const e of newTargets) { const d = detectStrongSignal(e, goal0); if (d.signal) { ev = e; det = d; break } }
                 const stale = archiveStaleness(evs)
                 const archiveBlind = stale.targetsSinceArchive >= ARCHIVE_STALE_LIMIT
-                const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL)
+                const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL && !llmBackedOff())
                 if (det.signal || archiveBlind || canJudge) {
                   st.lastJudgedToolId = newestId; dirty = true   // whole batch marked seen
                   if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
@@ -882,14 +909,14 @@ async function startGate(ctx) {
             st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
             let msg = NUDGE_TEXT(p.reason, p.goal), via2 = "static"
             const rm = reviewModel()
-            if (rm && rv && llmCalls < LLM_PER_POLL) {
+            if (rm && rv && llmCalls < LLM_PER_POLL && !llmBackedOff()) {
               try {
                 llmCalls++
                 const critique = await withTimeout(rv(rm, buildReviewPrompt(p.goal, p.answer, p.reason)), REVIEW_TIMEOUT_MS)
                 if (critique) { const rm2 = reviewMessage(critique, p.reason, p.goal); msg = rm2.text; via2 = rm2.usedLlm ? "llm" : "static(llm-too-short)" }
-                else via2 = "static(llm-empty)"
+                else via2 = llmBackedOff() ? "static(llm-backoff)" : "static(llm-empty)"
               } catch (e) { via2 = "static(llm-err)"; log("review-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 80)) }
-            }
+            } else if (rm && rv && llmBackedOff()) { via2 = "static(llm-backoff)" }
             const r = await sendWithFallback(sp, sid, decorateNudge(msg, st.nudges, Date.now()), p.delivery || "queue")
             log("POLL-NUDGE", String(sid).slice(0, 14), "n", st.nudges, "via", r.via, "src", via2, "fail=" + p.reason, "sent=" + r.sent, r.err || "")
           }
@@ -917,6 +944,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v26 ms=" + POLL_MS)
+    log("polling started v28 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
