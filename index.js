@@ -530,6 +530,24 @@ function buildSignalDirectivePrompt(goal, ev, det) {
     "Answer exactly one line: STEER: <one short sentence naming the signal it just got and telling it not to move on but to pursue it and see what happens>. Name no file or technique. Do not say OK.",
   ].join("\n")
 }
+// #5 session-scoped signal CONFIRMATION. A deterministic detector only flagged a POSSIBLE signal; the
+// LLM must verify it is a REAL signal, present in THIS subagent's OWN result, and relevant to THIS
+// GOAL — then steer only if the subagent is ignoring it. This prevents a misleading cross-class steer
+// (e.g. announcing an "RCE signal" in a session whose goal is SSRF). A false/irrelevant flag → OK.
+function buildSignalConfirmPrompt(goal, ev, det) {
+  return [
+    "You guard ONE bug-hunting sub-agent in real time. A pattern detector flagged a POSSIBLE '" + det.kind + "' signal",
+    "in THIS sub-agent's latest tool result. Your job: decide whether it is a REAL signal, actually present in",
+    "THIS result, and relevant to THIS sub-agent's GOAL — and whether the sub-agent is ignoring it.",
+    "GOAL (this session only): " + (goal || "(none)"),
+    "Detector guess: " + det.kind + " — " + (det.detail || ""),
+    "The tool RESULT (verbatim, truncated): <<<" + String(ev.output || "").slice(0, TOOL_OUT_CAP) + ">>>",
+    "If it is NOT a genuine signal, or belongs to a different bug class than this GOAL, or the sub-agent is",
+    "already pursuing it — answer exactly: OK  (do NOT invent or mislabel a signal).",
+    "Only if it is a real, relevant signal this sub-agent is dropping, answer: STEER: <one short sentence naming",
+    "the exact signal and telling it to pursue it now>. Name no file, payload, technique or next step.",
+  ].join("\n")
+}
 
 // Outcomes that mean the session was deliberately stopped/aborted by the orchestrator or user.
 // The gate must NEVER resurrect these (root-cause #1).
@@ -558,7 +576,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -820,7 +838,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v34 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v35 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -926,14 +944,20 @@ async function startGate(ctx) {
                   st.lastJudgedToolId = newestId; dirty = true   // whole batch marked seen
                   if (Date.now() - (st.lastRespSteerTs || 0) > RESP_COOLDOWN_MS) {
                     if (det.signal) {
-                      // HARD override: pursue a confirmed signal no matter what the model thinks.
-                      // The model only refines wording; if it's unavailable we use the deterministic directive.
-                      let directive = det.directive
-                      if (canJudge) { llmCalls++; try { const v = await withTimeout(rv(rm0, buildSignalDirectivePrompt(goal0, ev, det)), REVIEW_TIMEOUT_MS); const jr = parseJudge(v); if (jr.steer && jr.directive) directive = jr.directive } catch {} }
+                      // #5: the detector only flagged a POSSIBLE signal. In LLM mode the model must CONFIRM
+                      // it is real + relevant to THIS goal (session-scoped) before we steer — so we never
+                      // announce a misleading/wrong-class signal. Only in script-mode / LLM-down do we fall
+                      // back to the deterministic steer (never miss a blatant signal when there's no judge).
+                      let directive = null
+                      if (canJudge) {
+                        llmCalls++
+                        try { const v = await withTimeout(rv(rm0, buildSignalConfirmPrompt(goal0, ev, det)), REVIEW_TIMEOUT_MS); const jr = parseJudge(v); if (jr.steer && jr.directive) directive = jr.directive } catch {}
+                        if (!directive) { log("resp-signal-unconfirmed", String(sid).slice(0, 14), "kind", det.kind, "(LLM did not confirm — no steer)"); continue }
+                      } else { directive = det.directive }   // script mode / no LLM: deterministic safety net
                       st.respSteers = (st.respSteers || 0) + 1
                       const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live · signal:" + det.kind + "): " + directive, st.respSteers, Date.now()), "steer")
                       st.lastRespSteerTs = Date.now(); st.pending = true
-                      log("RESP-STEER", String(sid).slice(0, 14), "kind", det.kind, "detail", String(det.detail || "").slice(0, 30), "via", r.via, "sent=" + r.sent)
+                      log("RESP-STEER", String(sid).slice(0, 14), "kind", det.kind, "detail", String(det.detail || "").slice(0, 30), "confirmed", canJudge ? "llm" : "deterministic", "via", r.via, "sent=" + r.sent)
                       continue
                     } else if (archiveBlind) {
                       // DETERMINISTIC: the subagent is probing the target without ever consulting the
@@ -1054,6 +1078,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v34 ms=" + POLL_MS)
+    log("polling started v35 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

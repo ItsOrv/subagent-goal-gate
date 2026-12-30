@@ -107,6 +107,11 @@ ok(archiveBlindDue({ targetsSinceArchive: 5 }, { archivePushes: 2 }) === true, "
 ok(archiveBlindDue({ targetsSinceArchive: 9 }, { archivePushes: 3 }) === false, "blind but 3 pushes done → STOP (no dead-end loop)")
 ok(archiveBlindDue({ targetsSinceArchive: 1 }, { archivePushes: 0 }) === false, "not yet blind (under stale limit) → no push")
 
+console.log("# #5 session-scoped signal confirmation prompt (no cross-class misleading steer)")
+const scp = _test.buildSignalConfirmPrompt("prove SSRF", { output: "ami-id: ami-1" }, { kind: "internal", detail: "169.254" })
+ok(/this session only|THIS sub-agent|THIS GOAL/i.test(scp) && /prove SSRF/.test(scp), "confirm prompt is scoped to THIS session's goal")
+ok(/different bug class/i.test(scp) && /answer exactly: OK/i.test(scp) && /do NOT invent or mislabel/i.test(scp), "confirm prompt forbids mislabeling and allows OK")
+
 console.log("# LLM reviewer layer (v14: model-written critique, gate still rule-based)")
 const { buildReviewPrompt, reviewMessage, reviewer } = _test
 const rp = buildReviewPrompt("hunt RCE", "here is my answer with no table", "missing VAR-LEDGER block")
