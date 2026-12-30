@@ -28,7 +28,14 @@ const ARCH_ROOT = E.SUBAGENT_GATE_ARCHIVE || (ROOT + "\\security-archive-complet
 // archive root (normalized) so the gate works with ANY archive, not just the bug-bounty folder.
 // Plus the legacy bug-bounty markers, plus an optional extra from env (comma/space separated).
 const ARCH_ROOT_NORM = String(ARCH_ROOT).toLowerCase().replace(/\\/g, "/")
-const ARCHIVE_MARKERS = [ARCH_ROOT_NORM, "repo-extracts", "security-archive-complete-2026-12-20"]
+// The archive's own folder name (last path component) + its parent dir. Needed so a RELATIVE citation
+// ("archive/..." or "<archive-basename>/entry.md") and a relative archive READ are recognized, not just
+// an absolute path. This was the core bug: with ARCHIVE set to .../nado-test/archive, the gate only
+// knew the absolute marker, so every relative archive path the subagent cited counted as "no archive".
+const ARCH_PARENT = ARCH_ROOT_NORM.replace(/\/+$/, "").replace(/\/[^/]+$/, "")
+const ARCH_BASENAME = ARCH_ROOT_NORM.replace(/\/+$/, "").split("/").pop() || ""
+const ARCHIVE_MARKERS = [ARCH_ROOT_NORM, ARCH_BASENAME, "repo-extracts", "security-archive-complete-2026-12-20"]
+  .filter(m => m && m.length >= 4)
   .concat(String(E.SUBAGENT_GATE_ARCHIVE_MARK || "").toLowerCase().split(/[\s,]+/).filter(Boolean))
 function mentionsArchive(s) { const t = String(s || "").toLowerCase().replace(/\\/g, "/"); return ARCHIVE_MARKERS.some((m) => m && t.includes(m)) }
 const POLL_MS = 20_000
@@ -51,9 +58,6 @@ const LLM_BACKOFF_MS = Number(E.SUBAGENT_GATE_LLM_BACKOFF_MS || 1_200_000) // pa
 const FINAL_FINISH = new Set(["stop", "end_turn", "length", "content-filter"])
 // "give-up" language a lazy subagent uses to close a turn without really searching the archive.
 const GIVEUP_RE = /\b(no|not|nothing|none|couldn'?t|could not|unable to)\b[^.\n]{0,45}\b(found|find|match|matching|relevant|suitable|applicable|appropriate|exist|exists|available|payload|script|technique|vector|gadget)\b|not (found|present|available) in (the )?(archive|folder|repo-extracts|offline)/i
-// Evidence the subagent actually consulted the RIGHT index files (not a shallow grep):
-// a decision-map or a category README under the archive.
-const STRONG_EVIDENCE_RE = /playbooks[\\/][a-z0-9]+-decision-map\.md|PayloadsAllTheThings[\\/][^|\r\n`]+[\\/]README\.md|hacktricks[\\/]pentesting-web[\\/]/i
 
 function log(...a) { try { appendFileSync(fsp(LOG), new Date().toISOString() + " " + a.join(" ") + "\n") } catch {} }
 function enabled() { try { return existsSync(fsp(ENABLE)) } catch { return false } }
@@ -84,22 +88,48 @@ function asstReasoning(m) {
 }
 
 function norm(p) { return p.replace(/\//g, "\\").replace(/[",;:)\]*`]+$/, "").trim() }
-function resolveArchivePath(x) {
-  x = x.trim().replace(/^[`"'*]+|[`"'*]+$/g, "")
-  let full
-  if (/^[A-Za-z]:\\/.test(x)) full = x
-  else if (x.startsWith("security-archive-complete-2026-12-20")) full = ROOT + "\\" + x
-  else full = ARCH_ROOT + "\\" + x
-  return norm(full)
+// A cited string may be absolute, archive-relative ("smart-contract-vulnerabilities/x.md"),
+// archive-basename-relative ("archive/x.md") or ROOT-relative (legacy). Return every plausible
+// on-disk resolution; the caller keeps the one that actually EXISTS and sits UNDER the archive.
+function resolveArchiveCandidates(x) {
+  x = String(x).trim().replace(/^[`"'*(<\[]+|[`"'*)>\].,;:]+$/g, "")
+  if (!x) return []
+  const isAbs = /^[A-Za-z]:\\/.test(x) || x.startsWith("/")
+  if (isAbs) return [x]
+  return [ARCH_ROOT + "\\" + x, ARCH_PARENT.replace(/\//g, "\\") + "\\" + x, ROOT + "\\" + x].map(norm)
 }
-const PATH_RE = /(?:[A-Za-z]:\\[^|\r\n`]*?security-archive-complete-2026-12-20\\[^|\r\n`]+|security-archive-complete-2026-12-20[\\/][^|\r\n`]+|(?:repo-extracts|assets|pages)[\\/][^|\r\n`]+)/g
+// Back-compat single-path resolver (first candidate); some call sites still want one value.
+function resolveArchivePath(x) { return resolveArchiveCandidates(x)[0] || norm(String(x)) }
+// Does a resolved real path live inside the configured archive (so citing a target/contract file
+// does NOT count as an archive citation)? Containment OR a legacy marker, case/sep-insensitive.
+function underArchive(full) {
+  const f = fsp(full).toLowerCase().replace(/\\/g, "/")
+  if (ARCH_ROOT_NORM && f.startsWith(ARCH_ROOT_NORM)) return true
+  return /\/(?:repo-extracts|security-archive-complete-2026-12-20)\//.test(f) || /^(?:repo-extracts|security-archive-complete-2026-12-20)\//.test(f)
+}
+// Collect every token in the text that resolves to a real file UNDER the archive. Domain-agnostic:
+// works for a web payload library or a Solidity vulnerability archive. Existence+containment on disk
+// is the anti-gaming guarantee (a made-up path can't pass; a target-code path isn't "archive").
+function collectArchivePaths(text, exists = EX) {
+  const found = new Set()
+  for (const raw of String(text || "").split(/[\s|]+/)) {
+    if (raw.length < 6 || !/[\\/]/.test(raw)) continue
+    for (const full of resolveArchiveCandidates(raw)) {
+      if (full.length > 20 && exists(full) && underArchive(full)) { found.add(fsp(full).toLowerCase().replace(/\\/g, "/")); break }
+    }
+  }
+  return found
+}
 const HEADER_FIRST = new Set(["variable", "var", "متغیر", ""])
 // Observation channel where the proof/signal was seen. Blind/OOB bugs (SSRF, stored/blind XSS,
 // blind RCE/deserialization) show NOTHING in the direct response, so the ledger must declare the
 // channel. Accept any of: direct response diff, out-of-band callback, a secondary sink, or timing.
 // "pending" is allowed while a blind payload is planted but not yet observed (not a free pass — the
 // row still needs a real archive path and the agent must keep polling).
-const OBS_RE = /\b(response|reflect(ed|ion)?|status|body|error|oob|out[- ]?of[- ]?band|callback|webhook|dns|interact(sh)?|collaborator|canary|sink|stored|second[- ]?order|log(s|-viewer)?|email|timing|time[- ]?based|sleep|delay|blind|pending)\b/i
+// Web channels (response/OOB/timing/sink…) AND non-web channels: a smart-contract/other audit proves
+// a bug through a PoC test, a measured state/balance delta, a broken invariant, a revert or a trace —
+// not an HTTP response. Accept those so the gate fits any target, not only web apps.
+const OBS_RE = /\b(response|reflect(ed|ion)?|status|body|error|oob|out[- ]?of[- ]?band|callback|webhook|dns|interact(sh)?|collaborator|canary|sink|stored|second[- ]?order|log(s|-viewer)?|email|timing|time[- ]?based|sleep|delay|blind|pending|state[- ]?(delta|change|diff)|balance(s)?|invariant|assert(ion)?|revert(s|ed)?|poc|proof[- ]?of[- ]?concept|foundry|forge|hardhat|unit[- ]?test|exploit|overflow|underflow|accounting|re-?entr)\b/i
 
 function djb2(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(36) }
 
@@ -127,13 +157,7 @@ function parseLedger(text, exists = EX) {
     vars.add(first.replace(/\s+/g, " "))
     if (OBS_RE.test(cells.join(" | ")))   rowsWithObs++                 // row declares an observation channel
   }
-  const realPaths = new Set()
-  let m
-  PATH_RE.lastIndex = 0
-  while ((m = PATH_RE.exec(text)) !== null) {
-    const full = resolveArchivePath(m[0])
-    if (full.length > 40 && exists(full)) realPaths.add(full.toLowerCase())
-  }
+  const realPaths = collectArchivePaths(text, exists)
   const ok = dataRows >= 1 && realPaths.size >= 1
   const sig = ok ? djb2([...vars].sort().join("|") + "##" + [...realPaths].sort().join("|")) : ""
   return { dataRows, rowsWithObs, realPaths: realPaths.size, sig, ok }
@@ -206,16 +230,12 @@ function isStopDeclaration(text) {
   const firstLine = t.split(/\r?\n/)[0].trim()
   return firstLine.length <= 60 && /^(STOPPED|SUBAGENT-STOPPED|HALTED|STANDING DOWN)\b/i.test(firstLine)
 }
-// Did the answer cite a REAL decision-map / category README / hacktricks page (deep search), not a shallow grep?
+// Did the answer actually CONSULT the archive before closing — i.e. cite at least one real file that
+// exists under the archive? Domain-agnostic: a web decision-map/README OR a Solidity vulnerability
+// entry both count. This unblocks the dead-end where a legitimately-researched "nothing found" could
+// never close because the old check only accepted web-pentest paths.
 function hasStrongEvidence(text, exists = EX) {
-  let m
-  PATH_RE.lastIndex = 0
-  while ((m = PATH_RE.exec(text)) !== null) {
-    if (!STRONG_EVIDENCE_RE.test(m[0])) continue
-    const full = resolveArchivePath(m[0])
-    if (full.length > 40 && exists(full)) return true
-  }
-  return false
+  return collectArchivePaths(text, exists).size >= 1
 }
 
 // Robust delivery: try the chosen mode; if it throws (e.g. steer on a non-running turn), fall back to queue.
@@ -255,7 +275,7 @@ function decide(items, exists = EX) {
   if (isStopDeclaration(text)) return { action: "skip", reason: "session stopped by orchestrator (stop declaration)", goal }
   // Anti-laziness: a "nothing found" close is rejected unless it proves a deep search (decision-map / README / hacktricks).
   if (isGiveup(text) && !hasStrongEvidence(text, exists))
-    return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — the offline archive almost certainly has this. Open playbooks/<class>-decision-map.md AND the matching PayloadsAllTheThings/<class>/README.md (and hacktricks/pentesting-web) for THIS variable's class before claiming absence; cite the exact files in the ledger", sig: "", goal, answer: text }
+    return { action: "nudge", id: ans.id, reason: "you claimed nothing was found — before closing, open the README / decision-map / vulnerability entry under the research archive (" + ARCH_ROOT + ") that matches THIS GOAL's bug class, apply its checks/techniques to the target, and cite the exact on-disk archive file(s) in your VAR-LEDGER. Only then may you conclude.", sig: "", goal, answer: text }
   const chk = checkContract(text, exists)
   if (chk.ok) return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
   return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal, answer: text }
@@ -375,9 +395,10 @@ function archiveStaleness(events) {
   return { targetsSinceArchive, everTouched }
 }
 function buildArchiveDirective(goal, n) {
-  const g = String(goal || "").toLowerCase()
-  const cls = /ssrf/.test(g) ? "ssrf" : /rce|command|injection|deserial/.test(g) ? "rce" : /sqli|sql/.test(g) ? "sqli" : "xss"
-  return "You have fired " + n + " requests at the target WITHOUT once opening the offline research archive. That archive is NOT information about the target — it is the payload/technique library you MUST mine. Stop probing blindly: open repo-extracts\\playbooks\\" + cls + "-decision-map.md and the matching PayloadsAllTheThings\\...\\README.md (PDFs too — extract their text), pick concrete payloads from there, and cite the exact file path in your VAR-LEDGER before your next target request."
+  // Domain-agnostic: never name a web-only file (xss-decision-map.md …) — that was wrong on a
+  // smart-contract hunt and made the subagent distrust and IGNORE the gate. Point at the configured
+  // archive and let the subagent pick the entry that fits its own GOAL's bug class.
+  return "You have run " + n + " probes/requests at the target WITHOUT once consulting the offline research archive at " + ARCH_ROOT + ". That folder is NOT information about the target — it is a technique/vulnerability/payload library you must MINE and LEARN FROM, then apply to this target. Stop probing blindly: open the README / decision-map / vulnerability entry under " + ARCH_ROOT + " that matches your GOAL (for this GOAL: \"" + String(goal || "").slice(0, 120) + "\"), take the concrete technique/check/payload from it, and cite that exact on-disk file path in your VAR-LEDGER before your next probe."
 }
 // Pure: the per-response judge prompt. The model returns one line: "OK" or "STEER: <directive>".
 function buildResponseJudgePrompt(goal, ev) {
@@ -390,9 +411,9 @@ function buildResponseJudgePrompt(goal, ev) {
     "",
     "Decide if the sub-agent is about to WASTE this response. Intervene ONLY if one is clearly true:",
     " (a) the response carries a real signal for the GOAL's bug class (reflected payload, stack trace, SQL/OS error, unexpected 500, an OOB/interactsh hit, a timing delay, a redirect to an internal host) that must be PURSUED, or",
-    " (b) this response is the kind that requires consulting the offline archive (repo-extracts\\ decision-map / payloads) to pick the next payload, and the agent has not done so.",
-    "If the response is routine (a normal page, a 404, a 401 with no leak, a local file read) and no pursuit is warranted RIGHT NOW, answer exactly: OK",
-    "Otherwise answer: STEER: <one or two imperative sentences telling it the exact signal it must pursue and which archive file under repo-extracts\\ to open next>. Be specific to THIS response. Do not nag about ledger formatting here.",
+    " (b) this response is the kind that requires consulting the offline research archive (at " + ARCH_ROOT + ") to pick the next technique/payload/check, and the agent has not done so.",
+    "If the response is routine (a normal page, a 404, a 401 with no leak, a plain local file read) and no pursuit is warranted RIGHT NOW, answer exactly: OK",
+    "Otherwise answer: STEER: <one or two imperative sentences telling it the exact signal it must pursue and which archive file (under " + ARCH_ROOT + ") to open next>. Be specific to THIS response and this GOAL's bug class. Do not assume web vs smart-contract — follow the GOAL. Do not nag about ledger formatting here.",
   ].join("\n")
 }
 function parseJudge(raw) {
@@ -416,14 +437,16 @@ const INTERNAL_RE = /169\.254\.169\.254|\bami-id\b|"?instance-identity"?|compute
 // Out-of-band callback confirmations:
 const OOB_RE = /\binteract(?:sh)?\b|\boast(?:ify)?\.|burpcollaborator|\.oastify\.|dnslog\.|canarytokens|pingb\.in|requestrepo|webhook\.site.{0,40}(?:GET|POST|hit)/i
 function strongDirective(kind, goal) {
-  const g = String(goal || "").toLowerCase()
-  const cls = /ssrf/.test(g) ? "ssrf" : /rce|command|injection|deserial/.test(g) ? "rce" : /sqli|sql/.test(g) ? "sqli" : "xss"
+  // These fire only when a web-style signal is literally present in an HTTP response, so the wording
+  // stays web-flavored — but the archive path is generic (the configured root), never a hardcoded
+  // nonexistent "repo-extracts\" file. The subagent opens the matching entry under the real archive.
+  const A = ARCH_ROOT
   const map = {
-    reflect: "Your injected payload came back UNENCODED in the response — a live reflected-XSS signal. Do NOT move on. Open repo-extracts\\playbooks\\xss-decision-map.md and the matching PayloadsAllTheThings README, choose a context-breakout payload, and PROVE execution via an OOB callback or a headless/DOM check.",
-    errleak: "The response leaked a stack trace / SQL or interpreter error — a strong injection signal. Do NOT move on. Open repo-extracts\\playbooks\\" + cls + "-decision-map.md and escalate this error into a proof (extract data for SQLi, or confirm code/command exec), citing the archive file you used.",
-    http500: "The server returned 500 to your crafted input — that is an exploitable signal, not noise. Do NOT move on. Open repo-extracts\\playbooks\\" + cls + "-decision-map.md, bisect which parameter/payload triggered it, and escalate to a concrete proof.",
-    internal: "The response exposed internal/cloud-metadata content — a confirmed SSRF signal. Do NOT move on. Open repo-extracts\\playbooks\\ssrf-decision-map.md and pivot to read a sensitive internal endpoint (e.g. cloud credentials) to prove impact.",
-    oob: "An out-of-band callback fired from your payload — that is CONFIRMED blind execution. Do NOT move on. Open repo-extracts\\playbooks\\" + cls + "-decision-map.md and capture the full proof (callback log + the exact payload) in your VAR-LEDGER.",
+    reflect: "Your injected payload came back UNENCODED in the response — a live reflected-XSS signal. Do NOT move on. Open the XSS entry/decision-map under " + A + ", choose a context-breakout payload, and PROVE execution via an OOB callback or a headless/DOM check.",
+    errleak: "The response leaked a stack trace / SQL or interpreter error — a strong injection signal. Do NOT move on. Open the matching injection entry under " + A + " and escalate this error into a proof (extract data for SQLi, or confirm code/command exec), citing the archive file you used.",
+    http500: "The server returned 500 to your crafted input — that is an exploitable signal, not noise. Do NOT move on. Open the matching entry under " + A + ", bisect which parameter/payload triggered it, and escalate to a concrete proof.",
+    internal: "The response exposed internal/cloud-metadata content — a confirmed SSRF signal. Do NOT move on. Open the SSRF entry under " + A + " and pivot to read a sensitive internal endpoint (e.g. cloud credentials) to prove impact.",
+    oob: "An out-of-band callback fired from your payload — that is CONFIRMED blind execution. Do NOT move on. Open the matching entry under " + A + " and capture the full proof (callback log + the exact payload) in your VAR-LEDGER.",
   }
   return map[kind] || map.reflect
 }
@@ -455,7 +478,7 @@ function buildSignalDirectivePrompt(goal, ev, det) {
     "GOAL: " + (goal || "(none)"),
     "Signal kind: " + det.kind + " — detail: " + (det.detail || ""),
     "Response (truncated): <<<" + String(ev.output || "").slice(0, TOOL_OUT_CAP) + ">>>",
-    "Answer exactly one line: STEER: <one or two imperative sentences naming the exact signal, telling it to pursue now, and which file under repo-extracts\\ to open to escalate>. Do not say OK.",
+    "Answer exactly one line: STEER: <one or two imperative sentences naming the exact signal, telling it to pursue now, and which file under " + ARCH_ROOT + " to open to escalate>. Do not say OK.",
   ].join("\n")
 }
 
@@ -486,7 +509,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -739,7 +762,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v28 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v29 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -944,6 +967,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v28 ms=" + POLL_MS)
+    log("polling started v29 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

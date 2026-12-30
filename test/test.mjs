@@ -171,8 +171,8 @@ ok(dsig({command:"x"}, "GET / from abc.oast.live hit", "prove SSRF").kind === "o
 ok(dsig({command:"curl \"http://t/?q=';id;'\""}, "HTTP/1.1 500 Internal Server Error", "prove RCE").kind === "http500", "500 to crafted input → http500")
 ok(dsig({command:"curl http://t/"}, "HTTP/1.1 500 Internal Server Error").signal === false, "500 with NO crafted payload → no signal (avoid noise)")
 // directive is class-aware & non-empty
-ok(/xss-decision-map/.test(dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive), "reflect directive names xss decision-map")
-ok(/ssrf-decision-map/.test(dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive), "internal directive names ssrf decision-map")
+ok(/XSS/.test(dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive) && !/repo-extracts/.test(dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive), "reflect directive describes XSS signal, no hardcoded repo-extracts path")
+ok(/SSRF/.test(dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive) && !/repo-extracts/.test(dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive), "internal directive describes SSRF signal, no hardcoded repo-extracts path")
 
 console.log("# v20 hardening: goal contamination, archive-read false-signal, burst, part shapes")
 ok(_test.getGoal([{type:"user",id:"g",text:"GOAL: hunt RCE"},{type:"user",id:"n",text:"❌ SUBAGENT-GOAL-GATE rejected your last turn.\nYOUR GOAL: something else\nblah"}]) === "hunt RCE", "getGoal ignores the gate's own injected messages")
@@ -216,8 +216,10 @@ const mixed = [
 ]
 ok(archiveStaleness(mixed).targetsSinceArchive === 1, "archive read resets staleness (1 target after it)")
 ok(archiveStaleness(mixed).everTouched === true, "everTouched true after an archive read")
-ok(/decision-map/.test(buildArchiveDirective("prove SSRF", 5)) && /ssrf/.test(buildArchiveDirective("prove SSRF",5)), "archive directive is class-aware (ssrf) and names decision-map")
-ok(/PDF/i.test(buildArchiveDirective("prove XSS", 3)), "archive directive reminds about PDFs")
+// domain-neutral: NEVER hardcode a web-only file (the bug that made it nonsense on a Solidity hunt);
+// it points at the configured archive root and echoes the GOAL so the subagent picks the right entry.
+ok(!/repo-extracts|xss-decision-map|PayloadsAllTheThings/.test(buildArchiveDirective("find a reentrancy bug", 5)), "archive directive has NO hardcoded web path (domain-neutral)")
+ok(/reentrancy/i.test(buildArchiveDirective("find a reentrancy bug", 5)), "archive directive echoes the GOAL's own class, not an assumed web class")
 
 console.log("# v24 archive detection is config-derived (works for any archive, not just bug-bounty)")
 const { mentionsArchive } = _test
