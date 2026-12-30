@@ -149,13 +149,40 @@ function getGoal(items) {
     const m = items[i]
     if (!m || m.type !== "user") continue
     const t = textOf(m)
-    if (/SUBAGENT-GOAL-GATE/.test(t)) continue        // skip the gate's OWN injected nudges/steers (no GOAL contamination)
+    if (/SUBAGENT-GOAL-GATE|\[gate-ref |rejected your last turn|GOAL-GATE \(live/.test(t)) continue  // skip the gate's OWN messages (rotated headers → match stable markers)
     const mm = t.match(/GOAL:\s*([\s\S]*?)(?:\n\s*\n|$)/i)
     if (mm && mm[1].trim()) return mm[1].trim()
   }
   return ""
 }
 
+// A live, operator-issued directive: the user types `/subgoal <text>` or `SUBGOAL: <text>` directly
+// into the subagent's chat to steer it mid-hunt. The gate enforces it on every following response
+// (the LLM checks whether it is being carried out, and steers if not). Returns {text, id} of the
+// most recent operator directive, or null. Skips the gate's own injected messages.
+function getSubgoal(items) {
+  if (!Array.isArray(items)) return null
+  for (let i = items.length - 1; i >= 0; i--) {
+    const m = items[i]
+    if (!m || m.type !== "user") continue
+    const t = textOf(m)
+    if (/SUBAGENT-GOAL-GATE|\[gate-ref |rejected your last turn|GOAL-GATE \(live/.test(t)) continue
+    const mm = t.match(/^\s*(?:\/subgoal|SUBGOAL)\s*[:\-\s]\s*([\s\S]+)/i)
+    if (mm && mm[1].trim()) return { text: mm[1].trim().slice(0, 1200), id: m.id || ("sg" + i) }
+  }
+  return null
+}
+function buildSubgoalJudgePrompt(goal, subgoal, ev) {
+  return [
+    "You supervise a bug-bounty sub-agent in real time. The OPERATOR just issued a direct standing directive that overrides routine work until satisfied.",
+    "OPERATOR DIRECTIVE (must be obeyed now): " + subgoal,
+    "Sub-agent GOAL (background): " + (goal || "(none)"),
+    "The sub-agent's latest tool '" + (ev && ev.name || "?") + "' result (truncated):",
+    "<<<" + String(ev && ev.output || "").slice(0, TOOL_OUT_CAP) + ">>>",
+    "Is the sub-agent actually carrying out the OPERATOR DIRECTIVE right now? If yes, answer exactly: OK",
+    "If it is ignoring or drifting from the directive, answer: STEER: <one or two imperative sentences ordering it to do exactly what the operator asked, concretely, now>. Do not invent new tasks beyond the directive.",
+  ].join("\n")
+}
 function isGiveup(text) { return GIVEUP_RE.test(text) }
 // A deliberate stop declaration (orchestrator told the subagent to stop; it ended gracefully).
 // Only treat SHORT answers as stops, so a long analysis mentioning "stopped" is not misread.
@@ -434,7 +461,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -627,22 +654,51 @@ export default {
 async function startGate(ctx) {
     const G = globalThis
     const entry = (ctx && ctx.__server) ? "server" : "setup"
-    // Can THIS ctx actually gate (reach the session api)? Some runtimes invoke BOTH server() and
-    // setup() on the same default export, handing setup() a limited ctx with no session api. Never
-    // let such a powerless second instance dispose a healthy running one (that was the double-load bug).
     const canGate = !!(contextReader(ctx) && promptSender(ctx))
+
+    // Register the `/subgoal <text>` slash command on ANY ctx that supports commands, INDEPENDENTLY
+    // of gating. On opencode builds that split the plugin into two invocations (a `server()` that can
+    // gate but has no command domain, and a `setup()` that has commands but no session api), the
+    // command must be registered by whichever instance has it — without disturbing the gater. Once
+    // per process. The command injects a "SUBGOAL: <text>" turn (via the prompt callback opencode
+    // passes to execute, or a session sender) so the version-independent core enforces it.
+    try {
+      const cmd = ctx?.command || ctx?.client?.command
+      if (cmd && typeof cmd.transform === "function" && !G.__subagentGoalGateCmd) {
+        G.__subagentGoalGateCmd = true
+        const sp0 = promptSender(ctx)
+        await cmd.transform((editor) => editor.add({
+          name: "subgoal",
+          description: "Give this subagent a live directive the gate+LLM will enforce every turn",
+          execute: async (arg) => {
+            const text = String((arg && (arg.arguments ?? arg.args)) || "").trim()
+            const sid = arg && arg.sessionID
+            const msg = "SUBGOAL: " + text
+            if (!text) return
+            try {
+              if (typeof arg?.prompt === "function") await arg.prompt(msg)   // opencode-provided sender
+              else if (sp0 && sid) await sp0(sid, msg, "steer")
+            } catch {}
+          },
+        }))
+        log("subgoal-command registered (entry=" + entry + ")")
+      }
+    } catch (e) { log("subgoal-command skip: " + String(e?.message || e).slice(0, 80)) }
+
+    // GATING: only an instance that can reach the session api owns the poll loop. A non-gating
+    // instance (e.g. the split setup entry) must NEVER start a timer or seize/kill the gater — it
+    // has done its job (command registration) and returns. This is what keeps the hunt alive across
+    // restarts: the command-only instance can no longer silently disable supervision.
+    if (!canGate) { log("non-gating entry=" + entry + " keys=" + Object.keys(ctx || {}).join(",") + " — command-only, gater untouched"); return () => {} }
     const prev = G.__subagentGoalGate
-    if (prev && !prev.disposed) {
-      if (!canGate) { log("secondary entry=" + entry + " without session api — leaving active instance intact"); return () => {} }
-      try { prev.dispose() } catch {}   // new instance can gate → take over cleanly (single-flight)
-    }
+    if (prev && !prev.disposed) { try { prev.dispose() } catch {} }   // a gating instance replaces the prior gater (single-flight)
     const handle = { timer: null, disposed: false, canGate, dispose() { if (this.timer) { clearInterval(this.timer); this.timer = null } this.disposed = true } }
     G.__subagentGoalGate = handle
 
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v24 entry=" + (ctx && ctx.__server ? "server" : "setup") + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v25 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -707,6 +763,20 @@ async function startGate(ctx) {
             const rm0 = reviewModel()
             const goal0 = getGoal(items)
             const evs = extractToolEvents(items)
+            // ── OPERATOR /subgoal ── a live directive the user typed into the subagent chat. The
+            // moment a NEW one appears, confirm+enforce it immediately (bypassing the normal
+            // per-response cooldown, since the operator is actively steering), then keep enforcing
+            // it on each following response via the LLM judge below.
+            const subgoal = getSubgoal(items)
+            if (subgoal && subgoal.id !== st.lastSubgoalId) {
+              st.lastSubgoalId = subgoal.id; st.activeSubgoal = subgoal.text; dirty = true
+              st.respSteers = (st.respSteers || 0) + 1
+              const ack = "✅ SUBAGENT-GOAL-GATE: operator directive received and is now ENFORCED — do this now, above your routine work: " + subgoal.text
+              const r = await sendWithFallback(sp, sid, decorateNudge(ack, st.respSteers, Date.now()), "steer")
+              st.lastRespSteerTs = Date.now(); st.pending = true
+              log("SUBGOAL-SET", String(sid).slice(0, 14), "via", r.via, "sent=" + r.sent, String(subgoal.text).slice(0, 60))
+              continue
+            }
             if (goal0 && evs.length) {
               // ALL target tool results new since the last judged one (chronological), so a strong
               // signal buried in a burst of several requests between polls is never skipped.
@@ -748,17 +818,21 @@ async function startGate(ctx) {
                       log("RESP-STEER", String(sid).slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "via", r.via, "sent=" + r.sent)
                       continue
                     } else {
-                      // No blatant signal → ask the model whether a subtler pursuit is warranted.
+                      // No blatant signal → ask the model. If an operator /subgoal is active, the
+                      // model checks compliance with THAT (highest priority); else the generic judge.
                       llmCalls++
-                      const verdict = await withTimeout(rv(rm0, buildResponseJudgePrompt(goal0, ev)), REVIEW_TIMEOUT_MS)
+                      const usingSub = !!st.activeSubgoal
+                      const prompt = usingSub ? buildSubgoalJudgePrompt(goal0, st.activeSubgoal, ev) : buildResponseJudgePrompt(goal0, ev)
+                      const verdict = await withTimeout(rv(rm0, prompt), REVIEW_TIMEOUT_MS)
                       if (verdict == null || !String(verdict).trim()) { log("resp-judge-empty", String(sid).slice(0, 14), "tool", String(ev.name), "(model slow — no steer)") }
                       else {
                         const jr = parseJudge(verdict)
                         if (jr.steer) {
                           st.respSteers = (st.respSteers || 0) + 1
-                          const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live): " + jr.directive, st.respSteers, Date.now()), "steer")
+                          const tag = usingSub ? "⚡ SUBAGENT-GOAL-GATE (live · operator-directive): " : "⚡ SUBAGENT-GOAL-GATE (live): "
+                          const r = await sendWithFallback(sp, sid, decorateNudge(tag + jr.directive, st.respSteers, Date.now()), "steer")
                           st.lastRespSteerTs = Date.now(); st.pending = true
-                          log("RESP-STEER", String(sid).slice(0, 14), "kind", "judge", "via", r.via, "sent=" + r.sent)
+                          log("RESP-STEER", String(sid).slice(0, 14), "kind", usingSub ? "subgoal" : "judge", "via", r.via, "sent=" + r.sent)
                           continue
                         } else log("resp-ok", String(sid).slice(0, 14), "tool", String(ev.name))
                       }
@@ -823,6 +897,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v24 ms=" + POLL_MS)
+    log("polling started v25 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

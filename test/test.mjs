@@ -215,5 +215,17 @@ ok(mentionsArchive("ls /tmp/something") === false, "unrelated path does not matc
 // default ARCH_ROOT (bug-bounty) is in the marker set even on a linux test host
 ok(mentionsArchive("c:/bug bounty/security-archive-complete-2026-12-20/x") === true, "configured archive root (normalized, forward slashes) matches")
 
+console.log("# v25 operator /subgoal directive")
+const { getSubgoal, buildSubgoalJudgePrompt } = _test
+const mku = (id,t)=>({type:"user",id,text:t})
+ok(getSubgoal([mku("u1","GOAL: hunt"),mku("u2","/subgoal focus the withdraw path and write a PoC")]).text === "focus the withdraw path and write a PoC", "/subgoal form parsed")
+ok(getSubgoal([mku("u1","SUBGOAL: check reentrancy in burnNlp")]).text === "check reentrancy in burnNlp", "SUBGOAL: form parsed")
+ok(getSubgoal([mku("u1","GOAL: hunt"),mku("u2","just a normal message")]) === null, "no directive → null")
+ok(getSubgoal([mku("u1","/subgoal first"),mku("u2","/subgoal second")]).text === "second", "latest directive wins")
+ok(getSubgoal([mku("u1","/subgoal real"),mku("n","⚡ SUBAGENT-GOAL-GATE (live · operator-directive): do real")]).text === "real", "gate's own echo of the directive is ignored")
+ok(getSubgoal([mku("u1","/subgoal real"),mku("n","❌ GATE CHECK rejected your last turn.\nmore\n[gate-ref 3-abcd]")]).text === "real", "rotated-header gate nudge is skipped (not mistaken for operator msg)")
+ok(_test.getGoal([mku("g","GOAL: hunt rce"),mku("n","❌ SUPERVISOR NOTE rejected your last turn.\nYOUR GOAL: wrong\n[gate-ref 2-ef01]")]) === "hunt rce", "getGoal ignores rotated-header nudge that echoes YOUR GOAL")
+ok(/OPERATOR DIRECTIVE/.test(buildSubgoalJudgePrompt("g","do X",{name:"bash",output:"y"})) && /do X/.test(buildSubgoalJudgePrompt("g","do X",{name:"bash",output:"y"})), "subgoal judge prompt embeds the directive")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
