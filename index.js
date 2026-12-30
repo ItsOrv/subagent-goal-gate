@@ -24,6 +24,13 @@ const ENABLE = V32 + "\\plugin-gate.enabled"
 const TARGETS_FILE = V32 + "\\plugin-gate.targets"   // newline/space/comma list of PARENT session ids to govern
 const STATE_FILE = V32 + "\\plugin-gate-state.json"
 const ARCH_ROOT = E.SUBAGENT_GATE_ARCHIVE || (ROOT + "\\security-archive-complete-2026-12-20")
+// Markers that identify a path as "inside the research archive". Derived from the configured
+// archive root (normalized) so the gate works with ANY archive, not just the bug-bounty folder.
+// Plus the legacy bug-bounty markers, plus an optional extra from env (comma/space separated).
+const ARCH_ROOT_NORM = String(ARCH_ROOT).toLowerCase().replace(/\\/g, "/")
+const ARCHIVE_MARKERS = [ARCH_ROOT_NORM, "repo-extracts", "security-archive-complete-2026-12-20"]
+  .concat(String(E.SUBAGENT_GATE_ARCHIVE_MARK || "").toLowerCase().split(/[\s,]+/).filter(Boolean))
+function mentionsArchive(s) { const t = String(s || "").toLowerCase().replace(/\\/g, "/"); return ARCHIVE_MARKERS.some((m) => m && t.includes(m)) }
 const POLL_MS = 20_000
 const RENUDGE_MS = 120_000       // re-nudge an unresolved session no faster than this
 const BACKOFF_AFTER = 6          // after this many unresolved nudges, slow down (never fully silent)
@@ -288,8 +295,8 @@ const TARGET_NAME_RE = /^(bash|shell|fetch|webfetch|http|request|burp|browser|pl
 function isTargetTool(name, input, output) {
   const inStr = JSON.stringify(input || {})
   // NOT a target when the tool is plainly reading the offline archive / a local file (no network).
-  // This stops a `grep <script> repo-extracts/...` from being mistaken for a reflected-XSS response.
-  if (/repo-extracts|security-archive-complete/i.test(inStr) && !/https?:\/\/|\bcurl\b|\bwget\b/i.test(inStr)) return false
+  // This stops a `grep <script> <archive>/...` from being mistaken for a reflected-XSS response.
+  if (mentionsArchive(inStr) && !/https?:\/\/|\bcurl\b|\bwget\b/i.test(inStr)) return false
   if (/^\s*(cat|grep|rg|ls|find|head|tail|less|sed|awk|cd|echo)\b/.test(String((input && input.command) || "")) && !/https?:\/\//i.test(inStr)) return false
   const blob = (String(name || "") + " " + inStr + " " + String(output || "")).slice(0, 4000)
   if (TARGET_NAME_RE.test(String(name || "")) && TARGET_TOOL_RE.test(blob)) return true
@@ -300,7 +307,7 @@ function isTargetTool(name, input, output) {
 // actually consulted the research folder rather than just claiming to. Pure.
 function isArchiveRead(name, input) {
   const inStr = JSON.stringify(input || {})
-  if (!/repo-extracts|security-archive-complete-2026-12-20/i.test(inStr)) return false
+  if (!mentionsArchive(inStr)) return false
   if (/https?:\/\/|\bcurl\b|\bwget\b/i.test(inStr)) return false   // fetching over network ≠ reading the local archive
   return true
 }
@@ -427,7 +434,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, hasStrongEvidence, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -635,7 +642,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v23 entry=" + (ctx && ctx.__server ? "server" : "setup") + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v24 entry=" + (ctx && ctx.__server ? "server" : "setup") + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -816,6 +823,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v23 ms=" + POLL_MS)
+    log("polling started v24 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

@@ -207,5 +207,13 @@ ok(archiveStaleness(mixed).everTouched === true, "everTouched true after an arch
 ok(/decision-map/.test(buildArchiveDirective("prove SSRF", 5)) && /ssrf/.test(buildArchiveDirective("prove SSRF",5)), "archive directive is class-aware (ssrf) and names decision-map")
 ok(/PDF/i.test(buildArchiveDirective("prove XSS", 3)), "archive directive reminds about PDFs")
 
+console.log("# v24 archive detection is config-derived (works for any archive, not just bug-bounty)")
+const { mentionsArchive } = _test
+ok(mentionsArchive("grep x C:\\\\bug bounty\\\\security-archive-complete-2026-12-20\\\\repo-extracts\\\\a.md") === true, "legacy bug-bounty markers still match")
+ok(mentionsArchive("read repo-extracts/playbooks/xss.md") === true, "repo-extracts still matches")
+ok(mentionsArchive("ls /tmp/something") === false, "unrelated path does not match")
+// default ARCH_ROOT (bug-bounty) is in the marker set even on a linux test host
+ok(mentionsArchive("c:/bug bounty/security-archive-complete-2026-12-20/x") === true, "configured archive root (normalized, forward slashes) matches")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
