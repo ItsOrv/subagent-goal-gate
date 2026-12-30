@@ -21,6 +21,11 @@ const HOME = E.SUBAGENT_GATE_HOME || E.USERPROFILE || E.HOME || E.HOMEPATH || RO
 const V32 = E.SUBAGENT_GATE_V32 || (HOME + "\\.subagent-gate")
 const LOG = V32 + "\\plugin-gate.log"
 const ENABLE = V32 + "\\plugin-gate.enabled"
+// Operator STOP key (the user's own pause switch): while this file exists the gate stays alive and
+// keeps polling but sends NOTHING — no nudges, resumes or continues. Lets the user pause supervision
+// at will WITHOUT deleting/uninstalling the plugin. Nobody else writes it. (Separate from ENABLE,
+// which is the on/off install flag.)
+const STOP_FILE = V32 + "\\plugin-gate.stop"
 const TARGETS_FILE = V32 + "\\plugin-gate.targets"   // newline/space/comma list of PARENT session ids to govern
 const STATE_FILE = V32 + "\\plugin-gate-state.json"
 const ARCH_ROOT = E.SUBAGENT_GATE_ARCHIVE || (ROOT + "\\security-archive-complete-2026-12-20")
@@ -65,6 +70,7 @@ const GIVEUP_RE = /\b(no|not|nothing|none|couldn'?t|could not|unable to)\b[^.\n]
 
 function log(...a) { try { appendFileSync(fsp(LOG), new Date().toISOString() + " " + a.join(" ") + "\n") } catch {} }
 function enabled() { try { return existsSync(fsp(ENABLE)) } catch { return false } }
+function stopped() { try { return existsSync(fsp(STOP_FILE)) } catch { return false } }
 // Which model writes the critique: a file (hot, no restart) wins, else the env var, else "" (static template).
 function reviewModel() {
   try { const s = readFileSync(fsp(REVIEW_MODEL_FILE), "utf8").split(/\r?\n/).map(x => x.trim()).find(x => x && !x.startsWith("#")); if (s) return s } catch {}
@@ -322,6 +328,9 @@ function deliveryFor(st) { return (st.nudges || 0) >= STEER_AFTER ? "steer" : "q
 // Keep-alive timing: a STALE pass (already-accepted answer, nothing new since) means the subagent is
 // idle. Re-wake it no more than once per CONTINUE_MS so it keeps hunting until it declares SUBAGENT-DONE.
 function continueDue(st, now) { return (now - (st.lastContinueTs || 0)) > CONTINUE_MS }
+// #4 cap: push the subagent back to the folder only while it's blind AND we've pushed < ARCHIVE_PUSH_CAP
+// times. After the cap, a genuine "nothing applicable here" is accepted and we stop nagging (no loop).
+function archiveBlindDue(stale, st) { return (stale.targetsSinceArchive || 0) >= ARCHIVE_STALE_LIMIT && (st.archivePushes || 0) < ARCHIVE_PUSH_CAP }
 
 function latestId(items) { return (items && items.length) ? (items[items.length - 1].id || "") : "" }
 // Early-skip only when nothing is new AND the session is not in an unresolved-nudge state.
@@ -347,6 +356,9 @@ function checkRequestLog(entries, sinceMs, exists = EX) {
 // steers it. Silent otherwise (no mid-work spam).
 const RESP_COOLDOWN_MS = 30_000          // min gap between per-response steers to one session
 const ARCHIVE_STALE_LIMIT = 3            // target requests with ZERO archive reads before a forced steer
+const ARCHIVE_PUSH_CAP = 3               // after this many "go back to the folder" pushes with no suitable
+                                         // find, STOP insisting — a genuine no-find must not become a
+                                         // dead-end loop (the subagent may truly have nothing applicable)
 const TOOL_OUT_CAP = 2500                // truncate a tool output fed to the judge
 // Stringify a tool part's output/content (shape varies: string | {text} | array of parts).
 function toolTextOf(x) {
@@ -537,7 +549,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -799,7 +811,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v32 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v33 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -836,6 +848,7 @@ async function startGate(ctx) {
       const rc = contextReader(ctx), sp = promptSender(ctx), ls = sessionLister(ctx), rv = reviewer(ctx)
       if (!rc || !sp) { const t = Date.now(); if (t - lastInactiveLog > INACTIVE_LOG_MS) { lastInactiveLog = t; log("GATE-INACTIVE (no session api) — not gating; keys=" + Object.keys(ctx || {}).join(",")) } return }
       if (!enabled()) return
+      if (stopped()) { const t = Date.now(); if (t - lastInactiveLog > INACTIVE_LOG_MS) { lastInactiveLog = t; log("GATE-STOPPED (operator stop key present) — alive but sending nothing") } return }
       const targets = loadTargets()
       if (targets.size === 0) { const t = Date.now(); if (t - lastInactiveLog > INACTIVE_LOG_MS) { lastInactiveLog = t; log("GATE-IDLE (no targets in plugin-gate.targets) — governing nothing") } return }
       if (!ls) { log("no session.list api — cannot scope safely; governing nothing"); return }
@@ -893,7 +906,12 @@ async function startGate(ctx) {
                 let ev = newTargets[newTargets.length - 1], det = { signal: false }
                 for (const e of newTargets) { const d = detectStrongSignal(e, goal0); if (d.signal) { ev = e; det = d; break } }
                 const stale = archiveStaleness(evs)
-                const archiveBlind = stale.targetsSinceArchive >= ARCHIVE_STALE_LIMIT
+                // The subagent consulted the archive since its last target probe → it's not blind; reset
+                // the push counter so a future lapse starts fresh.
+                if (stale.targetsSinceArchive === 0 && stale.everTouched) st.archivePushes = 0
+                // Cap folder re-search pushes at ARCHIVE_PUSH_CAP: after that many with no result, accept
+                // that it may genuinely have nothing applicable and stop nagging (no dead-end loop).
+                const archiveBlind = archiveBlindDue(stale, st)
                 const canJudge = !!(rm0 && rv && llmCalls < LLM_PER_POLL && !llmBackedOff())
                 if (det.signal || archiveBlind || canJudge) {
                   st.lastJudgedToolId = newestId; dirty = true   // whole batch marked seen
@@ -913,10 +931,10 @@ async function startGate(ctx) {
                       // archive. Force it to the folder — no dependence on the model's judgment.
                       let directive = buildArchiveDirective(goal0, stale.targetsSinceArchive)
                       if (canJudge) { llmCalls++; try { const v = await withTimeout(rv(rm0, buildSignalDirectivePrompt(goal0, ev, { kind: "archive-blind", detail: stale.targetsSinceArchive + " target requests, 0 archive reads" })), REVIEW_TIMEOUT_MS); const jr = parseJudge(v); if (jr.steer && jr.directive) directive = jr.directive } catch {} }
-                      st.respSteers = (st.respSteers || 0) + 1
+                      st.respSteers = (st.respSteers || 0) + 1; st.archivePushes = (st.archivePushes || 0) + 1
                       const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live · archive-blind): " + directive, st.respSteers, Date.now()), "steer")
                       st.lastRespSteerTs = Date.now(); st.pending = true
-                      log("RESP-STEER", String(sid).slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "via", r.via, "sent=" + r.sent)
+                      log("RESP-STEER", String(sid).slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "push", st.archivePushes, "via", r.via, "sent=" + r.sent)
                       continue
                     } else {
                       // No blatant signal → ask the model. If an operator /subgoal is active, the
@@ -1026,6 +1044,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v32 ms=" + POLL_MS)
+    log("polling started v33 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

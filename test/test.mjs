@@ -100,6 +100,13 @@ ok(decide(mk("No exploitable reentrancy bug was found.\n" + good), existsLoose).
 ok(_test.continueDue({ lastContinueTs: 0 }, 9e12) === true, "stale pass, cooldown elapsed → re-wake due")
 ok(_test.continueDue({ lastContinueTs: 9e12 - 1000 }, 9e12) === false, "within cooldown → not due (no spam)")
 
+console.log("# #4 archive-push cap: force folder re-search at most 3x, then accept a genuine no-find")
+const { archiveBlindDue } = _test
+ok(archiveBlindDue({ targetsSinceArchive: 3 }, { archivePushes: 0 }) === true, "blind + 0 pushes → push")
+ok(archiveBlindDue({ targetsSinceArchive: 5 }, { archivePushes: 2 }) === true, "blind + 2 pushes → still push (3rd)")
+ok(archiveBlindDue({ targetsSinceArchive: 9 }, { archivePushes: 3 }) === false, "blind but 3 pushes done → STOP (no dead-end loop)")
+ok(archiveBlindDue({ targetsSinceArchive: 1 }, { archivePushes: 0 }) === false, "not yet blind (under stale limit) → no push")
+
 console.log("# LLM reviewer layer (v14: model-written critique, gate still rule-based)")
 const { buildReviewPrompt, reviewMessage, reviewer } = _test
 const rp = buildReviewPrompt("hunt RCE", "here is my answer with no table", "missing VAR-LEDGER block")
