@@ -33,6 +33,7 @@ const ARCHIVE_MARKERS = [ARCH_ROOT_NORM, "repo-extracts", "security-archive-comp
 function mentionsArchive(s) { const t = String(s || "").toLowerCase().replace(/\\/g, "/"); return ARCHIVE_MARKERS.some((m) => m && t.includes(m)) }
 const POLL_MS = 20_000
 const RENUDGE_MS = 120_000       // re-nudge an unresolved session no faster than this
+const RESUME_MS = 180_000        // gentle "continue" to a provider-errored subagent, at most this often
 const BACKOFF_AFTER = 6          // after this many unresolved nudges, slow down (never fully silent)
 const BACKOFF_MS = 600_000
 const STEER_AFTER = 2            // after this many ignored nudges, escalate delivery queue -> steer (wake idle)
@@ -226,6 +227,13 @@ function decide(items, exists = EX) {
   const lastAsst = items[lastAsstIdx]
   const settled = items.slice(lastAsstIdx + 1).some(i => i && (i.type === "idle" || i.type === "user"))
   if (lastAsst.finish === "tool-calls" && !settled) return { action: "skip", reason: "mid-turn (tool-calls)", goal }
+  // PROVIDER-ERROR GUARD: if the subagent's latest turn ended in an error (capacity/rate-limit/
+  // network — the model literally could not respond), DO NOT nudge. Nudging a session whose model
+  // is down just stacks identical messages it can never act on (the real cause of pile-up over a
+  // long run on a flaky free provider). Hold quietly; it resumes when the provider recovers.
+  if ((lastAsst.finish === "error" || lastAsst.error) && !settled) {
+    return { action: "resume", id: lastAsst.id || "err", reason: "provider-error", goal }
+  }
   let ans = null
   for (let i = items.length - 1; i >= 0; i--) { const m = items[i]; if (m && m.type === "assistant" && FINAL_FINISH.has(m.finish)) { ans = m; break } }
   if (!ans) return { action: "nudge", id: lastAsst.id || "no-answer", reason: "no finished answer with a VAR-LEDGER yet", sig: "", goal, answer: textOf(lastAsst) }
@@ -250,6 +258,12 @@ function plan(items, st, now, exists = EX) {
     if (d.id !== st.lastPassId && d.sig && d.sig === st.lastPassSig)
       return { action: "nudge", id: d.id, reason: "duplicate VAR-LEDGER — produce a fresh ledger for your latest response", delivery: deliveryFor(st), sig: d.sig, goal, answer: d.answer || "" }
     return { action: "pass", id: d.id, reason: d.reason, sig: d.sig, goal, ts: d.ts || 0 }
+  }
+  // provider-error: nudge is useless (model can't respond), but a rare gentle "resume" keeps a
+  // stalled subagent alive once the provider recovers — without stacking (long dedicated cooldown).
+  if (d.action === "resume") {
+    if (now - (st.lastResumeTs || 0) < RESUME_MS) return { action: "hold", id: d.id, reason: "provider-error (resume cooldown)", goal }
+    return { action: "resume", id: d.id, reason: d.reason, goal }
   }
   if (d.action !== "nudge") return { action: d.action, reason: d.reason, goal }
   // nudge: dedup same message within cadence; back off but never go silent
@@ -698,7 +712,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v25 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v26 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -858,6 +872,12 @@ async function startGate(ctx) {
           }
           if (p.action === "pass") { st.pending = false; if (st.lastPassId !== p.id) { st.lastPassId = p.id; st.lastPassSig = p.sig; st.lastPassTs = p.ts || Date.now(); st.nudges = 0; log("poll-pass", String(sid).slice(0, 14), "msg", String(p.id).slice(-6), p.reason) } continue }
           if (p.action === "hold" || p.action === "skip") { continue }
+          if (p.action === "resume") {
+            st.lastResumeTs = Date.now(); dirty = true
+            const r = await sendWithFallback(sp, sid, decorateNudge("↻ SUBAGENT-GOAL-GATE: your last turn hit a provider/capacity error — not a problem. Retry the same step and keep pursuing your GOAL; consult the archive as you go. Do not abandon the hunt.", (st.nudges || 0) + 1, Date.now()), "queue")
+            log("RESUME", String(sid).slice(0, 14), "via", r.via, "sent=" + r.sent)
+            continue
+          }
           if (p.action === "nudge") {
             st.pending = true; st.lastBadId = p.id; st.lastNudgeTs = Date.now(); st.nudges++
             let msg = NUDGE_TEXT(p.reason, p.goal), via2 = "static"
@@ -897,6 +917,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v25 ms=" + POLL_MS)
+    log("polling started v26 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

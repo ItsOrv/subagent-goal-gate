@@ -227,5 +227,17 @@ ok(getSubgoal([mku("u1","/subgoal real"),mku("n","❌ GATE CHECK rejected your l
 ok(_test.getGoal([mku("g","GOAL: hunt rce"),mku("n","❌ SUPERVISOR NOTE rejected your last turn.\nYOUR GOAL: wrong\n[gate-ref 2-ef01]")]) === "hunt rce", "getGoal ignores rotated-header nudge that echoes YOUR GOAL")
 ok(/OPERATOR DIRECTIVE/.test(buildSubgoalJudgePrompt("g","do X",{name:"bash",output:"y"})) && /do X/.test(buildSubgoalJudgePrompt("g","do X",{name:"bash",output:"y"})), "subgoal judge prompt embeds the directive")
 
+console.log("# v26 provider-error guard (do not nudge a dead/errored turn)")
+const GG = { type:"user", id:"g", text:"GOAL: hunt rce" }
+const errTurn = [GG, { type:"assistant", id:"e1", finish:"error", error:{message:"429 capacity"}, content:[{type:"text",text:""}] }]
+ok(decide(errTurn, existsLoose).action === "resume", "errored last turn → resume (not nudge)")
+ok(/provider-error/.test(decide(errTurn, existsLoose).reason), "resume reason names provider-error")
+// plan: resume respects a long cooldown so it never stacks
+ok(plan(errTurn, { lastResumeTs: 0 }, 1_000_000, existsLoose).action === "resume", "first resume fires")
+ok(plan(errTurn, { lastResumeTs: 1_000_000 }, 1_000_000 + 60_000, existsLoose).action === "hold", "resume within cooldown → hold (no stacking)")
+ok(plan(errTurn, { lastResumeTs: 1_000_000 }, 1_000_000 + 200_000, existsLoose).action === "resume", "resume again after cooldown")
+const errThenUser = [GG, { type:"assistant", id:"e1", finish:"error", error:{m:1}, content:[{type:"text",text:""}] }, { type:"user", id:"u2", text:"continue" }, { type:"assistant", id:"a2", finish:"stop", content:[{type:"text",text:"no ledger"}] }]
+ok(decide(errThenUser, existsLoose).action === "nudge", "error followed by a real finished answer → still nudges (guard is only for a trailing error)")
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
