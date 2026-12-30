@@ -72,6 +72,11 @@ const LLM_BACKOFF_MS = Number(E.SUBAGENT_GATE_LLM_BACKOFF_MS || 1_200_000) // pa
 const FINAL_FINISH = new Set(["stop", "end_turn", "length", "content-filter"])
 // "give-up" language a lazy subagent uses to close a turn without really searching the archive.
 const GIVEUP_RE = /\b(no|not|nothing|none|couldn'?t|could not|unable to)\b[^.\n]{0,45}\b(found|find|match|matching|relevant|suitable|applicable|appropriate|exist|exists|available|payload|script|technique|vector|gadget)\b|not (found|present|available) in (the )?(archive|folder|repo-extracts|offline)/i
+// A CONCRETE positive-finding claim. Used so an answer that PROVES a bug but also contains an incidental
+// "no other issues found" is NOT misread as a give-up (which would trap a successful hunt in an endless
+// nudge loop — the worst failure of the v32 no-quit rule). Phrasings are specific to a real proven bug.
+const POSITIVE_FIND_RE = /\bPoC\b|proof[- ]?of[- ]?concept|\bexploit (?:works|succeeded|confirmed|passes|passed|is possible)\b|attacker[_ ]?(?:profit|gain)|(?:attacker|we|i) (?:can |could |successfully )?(?:drain|drains|drained|steal|steals|stole|withdraw)\w*\b[^.\n]{0,40}\b(?:funds|tokens|eth|ether|vault|pool|collateral|balance)|funds?\b[^.\n]{0,20}\b(?:stolen|drained)|is (?:exploitable|vulnerable)\b|confirmed (?:the )?(?:bug|vuln\w*|exploit|reentranc\w*|vulnerability)|test\w*\s+pass\w*[^.\n]{0,40}(?:attacker|profit|drain|exploit)/i
+function hasPositiveFinding(text) { return POSITIVE_FIND_RE.test(String(text || "")) }
 
 function log(...a) { try { appendFileSync(fsp(LOG), new Date().toISOString() + " " + a.join(" ") + "\n") } catch {} }
 function enabled() { try { return existsSync(fsp(ENABLE)) } catch { return false } }
@@ -271,9 +276,11 @@ async function sendWithFallback(sp, sid, text, delivery) {
 }
 
 // Evaluate the session's last completed answer. Pure. Governs only if the session has a GOAL. {action,id,reason,sig,goal}
-function decide(items, exists = EX) {
+// goalHint: a GOAL remembered from an earlier turn, used when context compaction has scrolled the
+// "GOAL:" message out of the window — otherwise a long run would silently lose governance of the session.
+function decide(items, exists = EX, goalHint = "") {
   if (!Array.isArray(items) || !items.length) return { action: "skip", reason: "empty" }
-  const goal = getGoal(items)
+  const goal = getGoal(items) || goalHint
   if (!goal) return { action: "skip", reason: "no GOAL set for this session (ungoverned)" }
   let lastAsstIdx = -1
   for (let i = items.length - 1; i >= 0; i--) if (items[i] && items[i].type === "assistant") { lastAsstIdx = i; break }
@@ -296,16 +303,19 @@ function decide(items, exists = EX) {
   // declaring a stop (graceful, so outcome stays "succeeded" and the interrupted-outcome guard misses it),
   // DO NOT nudge/resurrect it. Matches a short stop declaration, not prose that merely contains the word.
   if (isStopDeclaration(text)) return { action: "skip", reason: "session stopped by orchestrator (stop declaration)", goal }
+  const positive = hasPositiveFinding(text)
   // A subagent may STOP ONLY when it has actually FOUND & PROVEN a bug, or the operator stops it — never
-  // on a "nothing found" conclusion, however well-researched. A negative close (even with SUBAGENT-DONE
-  // and a tidy ledger) is treated as a non-terminal give-up: keep hunting. This is the user's hard rule
-  // — the subagents are not allowed to quit a live bug-bounty target by declaring the target clean.
-  if (isGiveup(text))
+  // on a "nothing found" conclusion, however well-researched. A PURE negative (give-up language and NO
+  // concrete positive finding) is non-terminal even with SUBAGENT-DONE: keep hunting (user's hard rule).
+  // But an answer that DOES prove a bug and merely adds "no other issues" is NOT a give-up — accepting it
+  // is essential, else a successful hunt gets trapped in an endless nudge loop.
+  if (isGiveup(text) && !positive)
     return { action: "nudge", id: ans.id, reason: "a 'no bug / nothing exploitable' conclusion is NOT accepted and does NOT end the hunt — you may not stop until you FIND and PROVE a concrete vulnerability. Take the lead you already noticed (e.g. the CEI / external-call ordering you flagged as 'latent') and actually build the exploit: mine the research archive for the exact technique, write a PoC that triggers it, and record the observed proof. Keep going.", sig: "", goal, answer: text }
-  // Hunt is over ONLY when the subagent declares SUBAGENT-DONE on a POSITIVE finding (reached here means
-  // the answer is NOT a give-up). A valid ledger without SUBAGENT-DONE is an accepted finding, not the
-  // end — the poll loop re-wakes a STALE pass so the SAME subagent keeps hunting until it declares done.
-  if (DONE_RE.test(text)) return { action: "skip", reason: "hunt complete (bug found + SUBAGENT-DONE declared)", goal }
+  // Hunt is over when the subagent declares SUBAGENT-DONE and this is not a pure give-up (reached here =>
+  // either a positive finding, or at least not a 'nothing found' close). A valid ledger WITHOUT
+  // SUBAGENT-DONE is an accepted finding, not the end — the poll loop re-wakes a STALE pass so the SAME
+  // subagent keeps hunting until it declares done.
+  if (DONE_RE.test(text)) return { action: "skip", reason: "hunt complete (SUBAGENT-DONE; " + (positive ? "positive finding" : "non-giveup") + ")", goal }
   const chk = checkContract(text, exists)
   if (chk.ok) return { action: "pass", id: ans.id, reason: chk.reason, sig: chk.sig, goal, ts: (ans.time && ans.time.created) || 0 }
   return { action: "nudge", id: ans.id, reason: chk.reason, sig: "", goal, answer: text }
@@ -313,7 +323,7 @@ function decide(items, exists = EX) {
 
 // Fold timing / novelty / delivery into a final plan for one session. Pure & testable.
 function plan(items, st, now, exists = EX) {
-  const d = decide(items, exists)
+  const d = decide(items, exists, st && st.goal)   // st.goal = remembered GOAL, survives context compaction
   const goal = d.goal || ""
   if (d.action === "pass") {
     if (d.id !== st.lastPassId && d.sig && d.sig === st.lastPassSig)
@@ -576,7 +586,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -838,7 +848,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v35 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v36 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -898,11 +908,14 @@ async function startGate(ctx) {
           try { items = messagesOf(await withTimeout(Promise.resolve(rc(sid)), 35_000)) } catch (e) { log("ctx-err", String(sid).slice(0, 14), String(e?.message || e).slice(0, 100)); continue }
           if (!items || !items.length) continue
           const st = slot(sid); st.touched = Date.now()
+          // Remember the GOAL the first time we see it so context compaction (which can scroll the
+          // "GOAL:" message out of the window on a long run) never makes us lose governance of the session.
+          const gSeen = getGoal(items); if (gSeen) st.goal = gSeen
           // ── PER-RESPONSE (real-time) layer ── judge the newest unjudged TARGET tool result
           // mid-turn, so a dropped signal is caught in the moment, not after the whole turn.
           try {
             const rm0 = reviewModel()
-            const goal0 = getGoal(items)
+            const goal0 = gSeen || st.goal || ""
             const evs = extractToolEvents(items)
             // ── OPERATOR /subgoal ── a live directive the user typed into the subagent chat. The
             // moment a NEW one appears, confirm+enforce it immediately (bypassing the normal
@@ -1078,6 +1091,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v35 ms=" + POLL_MS)
+    log("polling started v36 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }

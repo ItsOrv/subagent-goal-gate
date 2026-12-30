@@ -96,6 +96,15 @@ ok(decide(mk("Reentrancy proven. SUBAGENT-DONE"), existsLoose).action === "skip"
 // the user's hard rule: a "no bug" conclusion may NOT end the hunt, even with SUBAGENT-DONE + a ledger
 ok(decide(mk("No exploitable reentrancy bug was found.\n" + good + "\nSUBAGENT-DONE"), existsLoose).action === "nudge", "negative conclusion + SUBAGENT-DONE → nudge (keep hunting, must not quit)")
 ok(decide(mk("No exploitable reentrancy bug was found.\n" + good), existsLoose).action === "nudge", "negative conclusion + valid ledger → still nudge (can't quit on 'clean target')")
+// WORST CASE: a PROVEN bug that also says "no other issues found" must NOT be trapped as a give-up
+ok(_test.hasPositiveFinding("Attacker drains 998 tokens via reentrancy; PoC passes.") === true, "positive-finding detector fires on a real proven bug")
+ok(_test.hasPositiveFinding("No exploitable reentrancy bug was found.") === false, "positive-finding detector does NOT fire on a clean 'nothing found'")
+ok(decide(mk("Attacker drains 998 tokens via reentrancy; PoC passes. No other issues found.\n" + good + "\nSUBAGENT-DONE"), existsLoose).action === "skip", "proven bug + SUBAGENT-DONE (with incidental 'no other issues') → accepted, NOT trapped")
+ok(decide(mk("Attacker drains 998 tokens; PoC passes.\n" + good), existsLoose).action === "pass", "proven bug without DONE → pass (keep hunting via keep-alive, not blocked as give-up)")
+// WORST CASE: context compaction scrolled the GOAL message out → a remembered goalHint keeps governance
+{ const compacted = [{ type: "assistant", id: "a", finish: "stop", content: [{ type: "text", text: "no ledger" }] }, { type: "idle" }]
+  ok(decide(compacted, existsLoose).action === "skip", "compacted ctx, no GOAL + no hint → skip (ungoverned)")
+  ok(decide(compacted, existsLoose, "hunt RCE").action === "nudge", "compacted ctx + remembered GOAL hint → still governed (nudge), session not abandoned") }
 // keep-alive timing (the poll loop re-wakes a stale pass once per CONTINUE_MS)
 ok(_test.continueDue({ lastContinueTs: 0 }, 9e12) === true, "stale pass, cooldown elapsed → re-wake due")
 ok(_test.continueDue({ lastContinueTs: 9e12 - 1000 }, 9e12) === false, "within cooldown → not due (no spam)")
