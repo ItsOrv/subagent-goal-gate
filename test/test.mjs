@@ -91,7 +91,10 @@ console.log("# LLM reviewer layer (v14: model-written critique, gate still rule-
 const { buildReviewPrompt, reviewMessage, reviewer } = _test
 const rp = buildReviewPrompt("hunt RCE", "here is my answer with no table", "missing VAR-LEDGER block")
 ok(/hunt RCE/.test(rp) && /missing VAR-LEDGER block/.test(rp) && /no table/.test(rp), "review prompt embeds goal, fail reason, and the answer")
-ok(/VAR-LEDGER/.test(rp) && /observation channel|OBSERVATION CHANNEL/i.test(rp), "review prompt states the contract it must restore")
+// guard charter: watches folder-consult / extract-and-apply / dropped-signal (A/B/C), and is forbidden
+// from dictating a file/payload/technique/next step (that would derail the subagent).
+ok(/A\)/.test(rp) && /B\)/.test(rp) && /C\)/.test(rp) && /SIGNAL/i.test(rp) && /EXTRACT and APPLY/i.test(rp), "review prompt encodes the A/B/C guard charter")
+ok(/which file to open/i.test(rp) && /Do NOT name any file/i.test(rp) && /answer exactly: OK/i.test(rp), "review prompt forbids dictating a path/step and allows OK")
 ok(buildReviewPrompt("g", "", "f").includes("no finished answer"), "empty answer handled")
 // reviewMessage: good critique is wrapped; junk/empty falls back to the static template
 ok(reviewMessage("You never opened the lfi decision-map; open playbooks/lfi-decision-map.md and prove via OOB.", "f", "g").text.includes("lfi-decision-map"), "valid critique passed through")
@@ -171,8 +174,10 @@ ok(dsig({command:"x"}, "GET / from abc.oast.live hit", "prove SSRF").kind === "o
 ok(dsig({command:"curl \"http://t/?q=';id;'\""}, "HTTP/1.1 500 Internal Server Error", "prove RCE").kind === "http500", "500 to crafted input → http500")
 ok(dsig({command:"curl http://t/"}, "HTTP/1.1 500 Internal Server Error").signal === false, "500 with NO crafted payload → no signal (avoid noise)")
 // directive is class-aware & non-empty
-ok(/XSS/.test(dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive) && !/repo-extracts/.test(dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive), "reflect directive describes XSS signal, no hardcoded repo-extracts path")
-ok(/SSRF/.test(dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive) && !/repo-extracts/.test(dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive), "internal directive describes SSRF signal, no hardcoded repo-extracts path")
+{ const rd = dsig({command:"curl '?q=<script>alert(1)</script>'"}, "<script>alert(1)</script>","prove reflected XSS").directive
+  ok(/reflection signal/i.test(rd) && /pursue this signal/i.test(rd) && !/repo-extracts|decision-map|which file/i.test(rd), "reflect directive names the signal and pushes pursuit, dictates no path/step") }
+{ const sd = dsig({command:"x"}, "ami-id: ami-1\ninstance-identity","prove SSRF").directive
+  ok(/SSRF signal/i.test(sd) && !/repo-extracts|decision-map|pivot to read/i.test(sd), "internal directive names SSRF signal, no dictated exploit step") }
 
 console.log("# v20 hardening: goal contamination, archive-read false-signal, burst, part shapes")
 ok(_test.getGoal([{type:"user",id:"g",text:"GOAL: hunt RCE"},{type:"user",id:"n",text:"❌ SUBAGENT-GOAL-GATE rejected your last turn.\nYOUR GOAL: something else\nblah"}]) === "hunt RCE", "getGoal ignores the gate's own injected messages")

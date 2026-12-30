@@ -403,17 +403,24 @@ function buildArchiveDirective(goal, n) {
 // Pure: the per-response judge prompt. The model returns one line: "OK" or "STEER: <directive>".
 function buildResponseJudgePrompt(goal, ev) {
   return [
-    "You supervise a bug-bounty sub-agent IN REAL TIME, one server response at a time. Judge ONLY this single tool result against the GOAL.",
-    "GOAL: " + (goal || "(none)"),
-    "The sub-agent just ran tool '" + (ev.name || "?") + "' with input: " + JSON.stringify(ev.input).slice(0, 600),
-    "The server/tool RESPONSE (truncated):",
+    "You are a GUARD watching a bug-hunting sub-agent IN REAL TIME, one tool result at a time. You are NOT",
+    "the hunter: never tell it which payload/technique/tool to use, which file to open, or what its next",
+    "step is — steering it off its own path is FORBIDDEN. It knows the target better than you.",
+    "GOAL (context only): " + (goal || "(none)"),
+    "It just ran tool '" + (ev.name || "?") + "' with input: " + JSON.stringify(ev.input).slice(0, 600),
+    "The tool RESULT (truncated):",
     "<<<", String(ev.output || "").slice(0, TOOL_OUT_CAP), ">>>",
     "",
-    "Decide if the sub-agent is about to WASTE this response. Intervene ONLY if one is clearly true:",
-    " (a) the response carries a real signal for the GOAL's bug class (reflected payload, stack trace, SQL/OS error, unexpected 500, an OOB/interactsh hit, a timing delay, a redirect to an internal host) that must be PURSUED, or",
-    " (b) this response is the kind that requires consulting the offline research archive (at " + ARCH_ROOT + ") to pick the next technique/payload/check, and the agent has not done so.",
-    "If the response is routine (a normal page, a 404, a 401 with no leak, a plain local file read) and no pursuit is warranted RIGHT NOW, answer exactly: OK",
-    "Otherwise answer: STEER: <one or two imperative sentences telling it the exact signal it must pursue and which archive file (under " + ARCH_ROOT + ") to open next>. Be specific to THIS response and this GOAL's bug class. Do not assume web vs smart-contract — follow the GOAL. Do not nag about ledger formatting here.",
+    "Speak up ONLY if one is clearly true:",
+    " (a) this result shows a SIGNAL of a possible vuln (a reflection, an error/leak, an unexpected 500, an",
+    "     OOB hit, a timing delay, an internal-host hint — and signals need NOT come from a server response)",
+    "     that the sub-agent looks about to ignore, or",
+    " (b) this result is one it should have taken to the research folder (a technique/payload library, NOT",
+    "     target info) and it has not consulted the folder — OR it consulted it shallowly and did not apply",
+    "     what was there.",
+    "If the result is routine and no such lapse is happening, answer exactly: OK",
+    "Otherwise answer: STEER: <one short sentence that ONLY points out the dropped signal, or that it must",
+    "go mine the folder / apply what it found>. Name NO file, payload, technique, or next step. Do not nag about ledger formatting.",
   ].join("\n")
 }
 function parseJudge(raw) {
@@ -440,13 +447,14 @@ function strongDirective(kind, goal) {
   // These fire only when a web-style signal is literally present in an HTTP response, so the wording
   // stays web-flavored — but the archive path is generic (the configured root), never a hardcoded
   // nonexistent "repo-extracts\" file. The subagent opens the matching entry under the real archive.
-  const A = ARCH_ROOT
+  // Guard, not hunter: name the SIGNAL and push pursuit; do NOT dictate the exploit steps or a file.
+  const tail = " Do NOT move on — pursue this signal now, mine the research folder for the matching technique, and record what you find."
   const map = {
-    reflect: "Your injected payload came back UNENCODED in the response — a live reflected-XSS signal. Do NOT move on. Open the XSS entry/decision-map under " + A + ", choose a context-breakout payload, and PROVE execution via an OOB callback or a headless/DOM check.",
-    errleak: "The response leaked a stack trace / SQL or interpreter error — a strong injection signal. Do NOT move on. Open the matching injection entry under " + A + " and escalate this error into a proof (extract data for SQLi, or confirm code/command exec), citing the archive file you used.",
-    http500: "The server returned 500 to your crafted input — that is an exploitable signal, not noise. Do NOT move on. Open the matching entry under " + A + ", bisect which parameter/payload triggered it, and escalate to a concrete proof.",
-    internal: "The response exposed internal/cloud-metadata content — a confirmed SSRF signal. Do NOT move on. Open the SSRF entry under " + A + " and pivot to read a sensitive internal endpoint (e.g. cloud credentials) to prove impact.",
-    oob: "An out-of-band callback fired from your payload — that is CONFIRMED blind execution. Do NOT move on. Open the matching entry under " + A + " and capture the full proof (callback log + the exact payload) in your VAR-LEDGER.",
+    reflect: "Your injected payload came back UNENCODED — a live reflection signal." + tail,
+    errleak: "The response leaked a stack trace / SQL or interpreter error — a strong injection signal." + tail,
+    http500: "The server returned 500 to your crafted input — an exploitable signal, not noise." + tail,
+    internal: "The response exposed internal / cloud-metadata content — a confirmed SSRF signal." + tail,
+    oob: "An out-of-band callback fired from your payload — CONFIRMED blind execution." + tail,
   }
   return map[kind] || map.reflect
 }
@@ -474,11 +482,13 @@ function detectStrongSignal(ev, goal) {
 // of the push (it does NOT get to veto the intervention). Must answer "STEER: <directive>".
 function buildSignalDirectivePrompt(goal, ev, det) {
   return [
-    "A deterministic detector CONFIRMED a strong vulnerability signal in the sub-agent's latest server response. The sub-agent must pursue it and must NOT move on. Your job is only to write the push.",
-    "GOAL: " + (goal || "(none)"),
+    "A deterministic detector CONFIRMED a vulnerability SIGNAL in the sub-agent's latest result. Your ONLY",
+    "job is to write a short push so it does not drop the signal. You are a guard, not the hunter: do NOT",
+    "tell it the exploit steps, which file to open, or what to do next — just make it pursue the signal.",
+    "GOAL (context only): " + (goal || "(none)"),
     "Signal kind: " + det.kind + " — detail: " + (det.detail || ""),
-    "Response (truncated): <<<" + String(ev.output || "").slice(0, TOOL_OUT_CAP) + ">>>",
-    "Answer exactly one line: STEER: <one or two imperative sentences naming the exact signal, telling it to pursue now, and which file under " + ARCH_ROOT + " to open to escalate>. Do not say OK.",
+    "Result (truncated): <<<" + String(ev.output || "").slice(0, TOOL_OUT_CAP) + ">>>",
+    "Answer exactly one line: STEER: <one short sentence naming the signal it just got and telling it not to move on but to pursue it and see what happens>. Name no file or technique. Do not say OK.",
   ].join("\n")
 }
 
@@ -580,18 +590,27 @@ function decorateNudge(text, n, nowMs) {
 function buildReviewPrompt(goal, answer, fail) {
   const a = String(answer || "").slice(-REVIEW_ANSWER_CAP) || "(the subagent produced no finished answer yet)"
   return [
-    "You are a STRICT bug-bounty reviewer gating a sub-agent. Do NOT do the hunting; judge its last turn.",
-    "The sub-agent's GOAL: " + (goal || "(none)"),
-    "A deterministic gate already REJECTED this turn. Machine reason: " + fail,
-    "",
-    "The sub-agent's last answer (verbatim, may be truncated):",
+    "You are a GUARD watching ONE bug-hunting sub-agent. You are NOT the hunter and you do NOT know the",
+    "target better than it does. It knows what it has done and what its next step is. You must NEVER tell",
+    "it which file to open, which payload/technique/tool to use, what the bug is, or what to do next —",
+    "steering it off its own path is FORBIDDEN and the worst thing you can do.",
+    "Your ONLY job is to watch its relationship with the offline research FOLDER — a library of",
+    "scripts/payloads/techniques (NOT information about the target) — and with signals it finds.",
+    "The sub-agent's GOAL (context only — do NOT re-plan it): " + (goal || "(none)"),
+    "A rule-based gate already flagged this turn (machine reason: " + fail + "). Its last turn:",
     "<<<", a, ">>>",
     "",
-    "Write a critique of 2-4 short sentences, addressed to the sub-agent as 'you', that:",
-    "1) names the SPECIFIC thing missing in THIS answer (quote its own words/variables where possible),",
-    "2) gives the exact next action — which research-archive file to open (the class decision-map / README / vulnerability entry that fits this GOAL), and which OBSERVATION CHANNEL (response diff / OOB callback / secondary sink / timing / pending) is required for this bug class,",
-    "3) insists it must emit/repair the VAR-LEDGER table (one row per controllable variable, each citing a real archive path and its observation channel) and must NOT stop until the GOAL is proven.",
-    "Answer DIRECTLY with the critique only. Do NOT think out loud, no preamble, no headings, no markdown fences, no reasoning section — just the critique text itself. Vary your wording from any prior nudge. Never tell it the bug is absent.",
+    "Decide if EXACTLY one of these is clearly true, and nothing beyond it:",
+    " A) it did NOT consult the research folder at all for this work;",
+    " B) it DID consult the folder but did not actually EXTRACT and APPLY what it needed — e.g. a shallow/",
+    "    narrow search, found little, and fell back to its own method (a THOROUGH search that genuinely",
+    "    finds nothing is ACCEPTABLE — do NOT flag that);",
+    " C) it got a SIGNAL of a possible vuln (which may NOT come from a server response) and ignored it.",
+    "If none is clearly true, answer exactly: OK",
+    "Otherwise write 1-2 short sentences, addressed as 'you', that ONLY name which of A/B/C happened and",
+    "tell it to go mine the folder (or to pursue the signal it dropped) and to record what it extracted in",
+    "its VAR-LEDGER. Do NOT name any file, path, payload, technique, or next step. Do NOT think out loud,",
+    "no preamble, no headings, no fences. Vary your wording. Never say the bug is absent.",
   ].join("\n")
 }
 
@@ -762,7 +781,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v29 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v30 entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -967,6 +986,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v29 ms=" + POLL_MS)
+    log("polling started v30 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
