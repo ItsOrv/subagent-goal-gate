@@ -144,7 +144,7 @@ let got = null
 const rvFake = reviewer({ experimental: { generate: { text: async (a) => { got = a; return "CRITIQUE-OK" } } } })
 ok(typeof rvFake === "function", "generate.text present → adapter function")
 ok((await rvFake("prov/model-x", "PROMPT")) === "CRITIQUE-OK", "adapter returns the model text")
-ok(got && got.providerID === "prov" && got.modelID === "model-x", "adapter splits provider/model id (top-level shape first)")
+ok(got && got.model && got.model.providerID === "prov" && got.model.id === "model-x", "adapter splits provider/model id (model.id shape first)")
 const rvThrow = reviewer({ experimental: { generate: { text: async () => { throw new Error("boom") } } } })
 ok((await rvThrow("p/m", "x")) === null, "adapter swallows throws → null (graceful fallback)")
 const rvEmpty = reviewer({ generate: { text: async () => ({ text: "" }) } })
