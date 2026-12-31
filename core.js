@@ -21,6 +21,7 @@ const HOME = E.SUBAGENT_GATE_HOME || E.USERPROFILE || E.HOME || E.HOMEPATH || RO
 const V32 = E.SUBAGENT_GATE_V32 || (HOME + "\\.subagent-gate")
 const LOG = V32 + "\\plugin-gate.log"
 const SENT_LOG = V32 + "\\plugin-gate.sent.log"   // full text of every message the gate sends (operator-visible)
+const VISIBLE_FILE = V32 + "\\plugin-gate.chat-visible"   // if present: deliver gate messages as visible chat messages
 const ARCHIVE_MIN_BYTES = Math.max(0, parseInt((typeof process!=="undefined"&&process.env&&process.env.SUBAGENT_GATE_ARCHIVE_MIN_BYTES)||"400",10)||400)
 const ENABLE = V32 + "\\plugin-gate.enabled"
 // Operator STOP key (the user's own pause switch): while this file exists the gate stays alive and
@@ -608,6 +609,7 @@ function archiveStaleness(events) {
 }
 // Append the full text of a sent message to the operator-visible sent-log, so the operator can watch
 // exactly what each sub-agent received and confirm the LLM is writing them.
+function chatVisible() { try { return existsSync(fsp(VISIBLE_FILE)) } catch { return false } }
 function logSent(sessionID, text) {
   try { appendFileSync(fsp(SENT_LOG), "\n===== " + new Date().toISOString() + "  " + String(sessionID || "").slice(0, 16) + " =====\n" + String(text || "") + "\n") } catch {}
 }
@@ -1304,6 +1306,6 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
-  folderReminderDue, folderOnly, logSent, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  folderReminderDue, folderOnly, logSent, chatVisible, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
   normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }

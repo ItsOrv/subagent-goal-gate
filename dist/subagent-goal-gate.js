@@ -23,6 +23,7 @@ const HOME = E.SUBAGENT_GATE_HOME || E.USERPROFILE || E.HOME || E.HOMEPATH || RO
 const V32 = E.SUBAGENT_GATE_V32 || (HOME + "\\.subagent-gate")
 const LOG = V32 + "\\plugin-gate.log"
 const SENT_LOG = V32 + "\\plugin-gate.sent.log"   // full text of every message the gate sends (operator-visible)
+const VISIBLE_FILE = V32 + "\\plugin-gate.chat-visible"   // if present: deliver gate messages as visible chat messages
 const ARCHIVE_MIN_BYTES = Math.max(0, parseInt((typeof process!=="undefined"&&process.env&&process.env.SUBAGENT_GATE_ARCHIVE_MIN_BYTES)||"400",10)||400)
 const ENABLE = V32 + "\\plugin-gate.enabled"
 // Operator STOP key (the user's own pause switch): while this file exists the gate stays alive and
@@ -610,6 +611,7 @@ function archiveStaleness(events) {
 }
 // Append the full text of a sent message to the operator-visible sent-log, so the operator can watch
 // exactly what each sub-agent received and confirm the LLM is writing them.
+function chatVisible() { try { return existsSync(fsp(VISIBLE_FILE)) } catch { return false } }
 function logSent(sessionID, text) {
   try { appendFileSync(fsp(SENT_LOG), "\n===== " + new Date().toISOString() + "  " + String(sessionID || "").slice(0, 16) + " =====\n" + String(text || "") + "\n") } catch {}
 }
@@ -1306,13 +1308,13 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
-  folderReminderDue, folderOnly, logSent, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  folderReminderDue, folderOnly, logSent, chatVisible, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
   normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }
 
 
 // ===== event-driven runtime (index.js) =====
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v44).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v45).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -1368,7 +1370,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v44"
+const VERSION = "v45"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",
@@ -1393,6 +1395,11 @@ async function sessContext(ctx, sessionID) {
 }
 // Deliver a steer/queue synthetic message to a running or idle sub-session; falls back to prompt.
 async function steer(ctx, sessionID, text, delivery = "steer") {
+  // chat-visible mode (control file plugin-gate.chat-visible): deliver as a real user message via prompt
+  // so it shows in the sub-agent's CHAT, not only as a synthetic steer note the UI hides in "thinking".
+  if (chatVisible()) {
+    try { await ctx.session.prompt({ sessionID, text, delivery }); return { sent: true, via: "prompt-visible" } } catch {}
+  }
   try { if (ctx.session.synthetic) { await ctx.session.synthetic({ sessionID, text, delivery }); return { sent: true, via: delivery } } } catch {}
   try { await ctx.session.prompt({ sessionID, text }); return { sent: true, via: "prompt" } } catch (e) {
     return { sent: false, via: "none", err: String(e?.message || e).slice(0, 100) }

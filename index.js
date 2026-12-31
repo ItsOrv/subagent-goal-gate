@@ -1,4 +1,4 @@
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v44).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v45).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -27,7 +27,7 @@ const {
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT,
   addPolicy, operatorPolicy, GUARD_CONTROL_TITLE,
   ARCH_ROOT, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, CONTINUE_MS,
-  folderReminderDue, folderOnly, logSent, recoverDelay, isStopOrder, buildResumePrompt,
+  folderReminderDue, folderOnly, logSent, chatVisible, recoverDelay, isStopOrder, buildResumePrompt,
   normalizeBody, isDuplicateBody, rememberBody, ARCHIVE_EVERY, RECOVER_MS,
 } = _infra
 
@@ -71,7 +71,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v44"
+const VERSION = "v45"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",
@@ -96,6 +96,11 @@ async function sessContext(ctx, sessionID) {
 }
 // Deliver a steer/queue synthetic message to a running or idle sub-session; falls back to prompt.
 async function steer(ctx, sessionID, text, delivery = "steer") {
+  // chat-visible mode (control file plugin-gate.chat-visible): deliver as a real user message via prompt
+  // so it shows in the sub-agent's CHAT, not only as a synthetic steer note the UI hides in "thinking".
+  if (chatVisible()) {
+    try { await ctx.session.prompt({ sessionID, text, delivery }); return { sent: true, via: "prompt-visible" } } catch {}
+  }
   try { if (ctx.session.synthetic) { await ctx.session.synthetic({ sessionID, text, delivery }); return { sent: true, via: delivery } } } catch {}
   try { await ctx.session.prompt({ sessionID, text }); return { sent: true, via: "prompt" } } catch (e) {
     return { sent: false, via: "none", err: String(e?.message || e).slice(0, 100) }
