@@ -277,7 +277,7 @@ function getControlPolicies(items) {
     if (!m || m.type !== "user") continue
     const t = textOf(m)
     const mm = t.match(/^\s*(?:\/guard|POLICY)\s*[:\-\s]\s*([\s\S]+)/i)
-    if (mm && mm[1].trim()) out.push({ text: mm[1].trim().slice(0, 600), id: m.id || ("pol" + out.length) })
+    if (mm && mm[1].trim()) out.push({ text: mm[1].trim().slice(0, 2000), id: m.id || ("pol" + out.length) })
   }
   return out
 }
@@ -418,26 +418,42 @@ const ARCHIVE_PUSH_CAP = 3               // after this many "go back to the fold
                                          // dead-end loop (the subagent may truly have nothing applicable)
 const TOOL_OUT_CAP = 2500                // truncate a tool output fed to the judge
 
-// ── archive reminder cadence (operator spec): mandatory folder-reference check every N server
-// responses, not capped. A "server response" = one completed sub-agent turn. If N responses pass
-// with no archive consult, the guard MUST remind (LLM-authored, varied). ─────────────────────────
-const ARCHIVE_EVERY = Math.max(1, parseInt(process.env.SUBAGENT_GATE_ARCHIVE_EVERY || "5", 10) || 5)
-// due when this many responses have elapsed since the last archive consult (or since the last reminder)
-function archiveReminderDue(st, every = ARCHIVE_EVERY) { return (st.respSinceArchive || 0) >= every }
+// ── folder reminder cadence (operator spec): remind on every ARCHIVE_EVERY target actions in a row
+// without a folder consult. Never capped; a consult resets the count. ─────────────────────────────
+const ARCHIVE_EVERY = Math.max(1, parseInt(E.SUBAGENT_GATE_ARCHIVE_EVERY || "5", 10) || 5)
+function folderReminderDue(stale, st, every = ARCHIVE_EVERY) {
+  const n = stale.targetsSinceArchive || 0
+  if (n < (st.folderRemindedAt || 0)) st.folderRemindedAt = 0
+  return n - (st.folderRemindedAt || 0) >= every
+}
+// The operator can silence every per-response message except the folder reminder with this policy tag.
+function folderOnly(policy) { return /\[FOLDER-ONLY\]/i.test(String(policy || "")) }
 
 // ── provider/capacity failure recovery: a sub-agent whose turn FAILED must be told to continue fast,
 // so a 10h+ hunt never dies on a transient provider error. Throttled, never capped. ───────────────
 const RECOVER_MS = Math.max(2000, parseInt(process.env.SUBAGENT_GATE_RECOVER_MS || "8000", 10) || 8000)
-function recoverDue(st, now) { return (now - (st.lastRecoverTs || 0)) > RECOVER_MS }
-// Prompt the reviewer LLM to author a short, varied "keep going after a provider error" nudge.
-function buildRecoveryPrompt(goal, errText) {
+// Wait before waking a failed sub-agent: RECOVER_MS, doubling on consecutive failures, at most 5 min.
+function recoverDelay(streak) { return Math.min(RECOVER_MS * 2 ** Math.min(Math.max(0, (streak || 1) - 1), 10), 300_000) }
+// Did the main agent / operator order this sub-agent to stop? Looks at the last message the gate did not write.
+function isStopOrder(items) {
+  for (let i = (items || []).length - 1; i >= 0; i--) {
+    const m = items[i]
+    if (!m || (m.type !== "user" && m.type !== "synthetic")) continue
+    const x = textOf(m).trim()
+    if (!x || /\[gate-ref /.test(x)) continue
+    return /^(SUBAGENT-)?STOP\b(?!\s+(when|only|after|if|once)\b)/i.test(x) || /^(متوقف شو|توقف کن|بایست)/.test(x)
+  }
+  return false
+}
+function buildResumePrompt(why, previous = []) {
   return [
-    "You are a GUARD watching ONE bug-hunting sub-agent. Its last turn FAILED with a provider/capacity",
-    "error (not its own mistake): " + (String(errText || "provider error").slice(0, 200)),
-    "Its GOAL (context only — do NOT re-plan it, do NOT name a file/payload/technique/next step): " + (goal || "(none)"),
-    "Write ONE short sentence, addressed as 'you', telling it the error was transient and to resume its",
-    "own last step and keep pursuing the GOAL — nothing else. No preamble, no headings, no fences.",
-    "Vary your wording so it never reads identical to an earlier message.",
+    "You are a GUARD watching ONE sub-agent. It has stopped, and nobody ordered it to stop.",
+    "Why it stopped: " + String(why || "provider error").slice(0, 200),
+    "Write 1-2 short sentences, addressed as 'you': say why it stopped, and tell it to continue from exactly",
+    "where it stopped. Do NOT suggest a direction, technique, file, payload or next step.",
+    ...(previous.length ? ["Messages already sent (do NOT reuse their wording or sentence structure):",
+      ...previous.slice(0, 5).map(p => "  - " + String(p).slice(0, 200))] : []),
+    "Reply with ONLY the message - no preamble, no headings, no fences.",
   ].join("\n")
 }
 
@@ -556,18 +572,21 @@ function buildArchiveDirective(goal, n) {
 // write a SHORT, SPECIFIC warning that (a) names what it actually just did, (b) says it skipped the
 // folder, (c) tells it to go mine the folder — in fresh wording each time (kills the identical-message
 // feel). Guard-only: it must NOT prescribe a file/payload/next-step. Returns a prompt for the reviewer.
-function buildArchiveBlindPrompt(goal, recentActions, n) {
+function buildArchiveBlindPrompt(goal, recentActions, n, previous = []) {
   return [
     "You are a GUARD watching ONE bug-hunting sub-agent in real time. It has now made " + n + " probing",
     "actions on the TARGET without opening the offline research FOLDER (a technique/payload library, NOT",
-    "target info) even once. Write a SHORT warning (1-2 sentences, addressed as 'you') that:",
+    "target info) in between. Write a SHORT warning (1-2 sentences, addressed as 'you') that:",
     "  1) names concretely what it has just been doing (quote one of its own recent actions),",
-    "  2) points out it has NOT gone to the folder to find the right technique for this,",
+    "  2) gives the REASON for the warning: the operator's rule is that every " + ARCHIVE_EVERY + " requests need a visit to",
+    "     the folder, and it broke that rule by making " + n + " without one,",
     "  3) tells it to open the folder, learn the matching technique, and record which file it used.",
     "Its GOAL (context only): " + String(goal || "").slice(0, 160),
     "Its recent actions:",
     recentActions.slice(0, 6).map((a, i) => "  - " + String(a).slice(0, 140)).join("\n"),
-    "HARD RULES: do NOT name any file/path/payload/technique or tell it the next step — that is the",
+    ...(previous.length ? ["Warnings already sent (do NOT reuse their wording or sentence structure):",
+      ...previous.slice(0, 5).map(p => "  - " + String(p).slice(0, 200))] : []),
+    "The folder path is appended for you. HARD RULES: do NOT name any file/path/payload/technique or tell it the next step — that is the",
     "sub-agent's job, and prescribing it would derail the hunt. Vary your wording from any previous",
     "warning. Reply with ONLY the warning text — no preamble, no headings, no fences.",
   ].join("\n")
@@ -709,7 +728,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, archiveReminderDue, recoverDue, buildRecoveryPrompt, normalizeBody, isDuplicateBody, rememberBody }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, folderReminderDue, folderOnly, recoverDelay, isStopOrder, buildResumePrompt, normalizeBody, isDuplicateBody, rememberBody }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -1235,6 +1254,6 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
-  archiveReminderDue, recoverDue, buildRecoveryPrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  folderReminderDue, folderOnly, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
   normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }

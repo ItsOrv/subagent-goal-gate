@@ -322,20 +322,23 @@ console.log("# GUARD-CONTROL: operator policy channel")
   // withPolicy prepends when a policy file exists; with none it returns the prompt unchanged
   ok(withPolicy("JUDGE PROMPT") === "JUDGE PROMPT" || /OPERATOR STANDING POLICY/.test(withPolicy("JUDGE PROMPT")), "withPolicy is a no-op without policy, or prepends the policy header") }
 
-console.log("# archive reminder cadence (every N responses, mandatory)")
-{ const { archiveReminderDue } = _test
-  ok(archiveReminderDue({ respSinceArchive: 5 }, 5) === true, "reminder due at exactly N responses without a folder consult")
-  ok(archiveReminderDue({ respSinceArchive: 4 }, 5) === false, "reminder NOT due before N responses")
-  ok(archiveReminderDue({ respSinceArchive: 9 }, 5) === true, "reminder still due past N (never silently skipped)")
-  ok(archiveReminderDue({}, 5) === false, "no reminder when counter unset") }
+console.log("# folder reminder cadence (every 5 target actions, never capped)")
+{ const { folderReminderDue, folderOnly } = _test
+  const st = {}, sent = []
+  for (let n = 1; n <= 30; n++) if (folderReminderDue({ targetsSinceArchive: n }, st, 5)) { sent.push(n); st.folderRemindedAt = n }
+  ok(sent.join() === "5,10,15,20,25,30", "reminds at every 5th action with no cap, even if the folder was never opened")
+  ok(folderReminderDue({ targetsSinceArchive: 0 }, st, 5) === false && st.folderRemindedAt === 0, "a folder consult resets the count")
+  ok(folderReminderDue({ targetsSinceArchive: 4 }, st, 5) === false && folderReminderDue({ targetsSinceArchive: 5 }, st, 5) === true, "counts a full 5 again after the reset")
+  ok(folderOnly("2026-12-31 [FOLDER-ONLY] x") && !folderOnly("judge harder"), "folder-only tag is recognised in the policy") }
 
-console.log("# provider failure recovery throttle")
-{ const { recoverDue } = _test
-  ok(recoverDue({}, 9_999_999) === true, "recovery fires the first time a turn fails")
-  ok(recoverDue({ lastRecoverTs: 1000 }, 1000 + 2000) === false, "recovery throttled inside RECOVER_MS")
-  ok(recoverDue({ lastRecoverTs: 1000 }, 1000 + 60000) === true, "recovery fires again after the throttle window")
-  const rp = _test.buildRecoveryPrompt("find RCE", "429 capacity")
-  ok(/provider/i.test(rp) && /GOAL/.test(rp) && /do NOT name a file/i.test(rp) && /Vary your wording/i.test(rp), "recovery prompt is guard-only, mentions the error, asks to vary wording") }
+console.log("# resume after a failure, but never after a stop order")
+{ const { recoverDelay, isStopOrder, buildResumePrompt } = _test
+  ok(recoverDelay(1) === 8000 && recoverDelay(2) === 16000 && recoverDelay(50) === 300000, "back-off doubles and is capped at 5 minutes")
+  const u = text => ({ type: "user", text }), gate = { type: "synthetic", text: "keep going [gate-ref 1-abc]" }
+  ok(isStopOrder([u("GOAL: x"), u("STOP - work is over"), gate]) === true, "stop order from the main agent is honoured, gate messages are ignored")
+  ok(isStopOrder([u("STOP"), u("continue with the login flow")]) === false, "a later prompt lifts the stop")
+  ok(isStopOrder([u("GOAL: find RCE. Do not stop early.")]) === false && isStopOrder([u("Stop only when proven")]) === false, "ordinary briefs are not stop orders")
+  ok(/429/.test(buildResumePrompt("429", ["old"])) && /Do NOT suggest a direction/.test(buildResumePrompt("x")), "resume prompt carries the reason and forbids guidance") }
 
 console.log("# duplicate-message guard")
 { const { normalizeBody, isDuplicateBody, rememberBody } = _test
