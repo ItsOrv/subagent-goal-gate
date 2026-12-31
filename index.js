@@ -412,16 +412,37 @@ function extractToolEvents(items) {
 // Heuristic: did this tool call interact with the TARGET (an HTTP request/response), as opposed to
 // a local file read/grep? Only those are worth a (costly) real-time judge.
 const TARGET_TOOL_RE = /\b(curl|wget|http|https?:\/\/|requests\.|urllib|fetch|axios|nc |ncat|openssl s_client|burp|sqlmap|ffuf|nuclei|interactsh)\b/i
-const TARGET_NAME_RE = /^(bash|shell|fetch|webfetch|http|request|burp|browser|playwright|puppeteer)/i
+const TARGET_NAME_RE = /^(bash|shell|fetch|webfetch|http|request|burp|browser|playwright|puppeteer|read|grep|glob|edit|write|list)/i
+// Pure shell bookkeeping / navigation — neither target work nor archive consultation. True only when
+// EVERY &&/;/|-separated segment is a bare navigation verb (so `cd x && ls` is nav, but `cd x && forge
+// test` is real work).
+const NAV_VERB_RE = /^\s*(cd|ls|pwd|echo|mkdir|clear|export|which|whoami|date|true|:)\b/i
+function isNavOnly(cmd) {
+  const segs = String(cmd || "").split(/\s*(?:&&|\|\||;|\|)\s*/).filter(s => s.trim())
+  return segs.length > 0 && segs.every(s => NAV_VERB_RE.test(s))
+}
+// Is this tool call the subagent DOING HUNTING WORK ON THE TARGET, as opposed to consulting the offline
+// research archive? Domain-agnostic: a web hunt (curl/burp/HTTP) AND a code/contract hunt (grep/sed/cat/
+// forge/hardhat/slither/cast/python over the TARGET, building a PoC, running tests) both count. Only an
+// archive read or pure navigation does NOT. This is what makes archive-blindness detection fire for a
+// smart-contract (or any non-web) target — the whole point of the gate, previously broken for non-web.
 function isTargetTool(name, input, output) {
   const inStr = JSON.stringify(input || {})
-  // NOT a target when the tool is plainly reading the offline archive / a local file (no network).
-  // This stops a `grep <script> <archive>/...` from being mistaken for a reflected-XSS response.
-  if (mentionsArchive(inStr) && !/https?:\/\/|\bcurl\b|\bwget\b/i.test(inStr)) return false
-  if (/^\s*(cat|grep|rg|ls|find|head|tail|less|sed|awk|cd|echo)\b/.test(String((input && input.command) || "")) && !/https?:\/\//i.test(inStr)) return false
-  const blob = (String(name || "") + " " + inStr + " " + String(output || "")).slice(0, 4000)
-  if (TARGET_NAME_RE.test(String(name || "")) && TARGET_TOOL_RE.test(blob)) return true
-  return /HTTP\/\d|\bset-cookie\b|<html|<!doctype|\b\d{3}\s+(OK|Found|Moved|Internal Server Error|Not Found|Forbidden)\b/i.test(String(output || "").slice(0, 4000))
+  const cmd = String((input && input.command) || "")
+  // Consulting the archive is NOT target work (this is how we tell "went to the folder" apart).
+  if (isArchiveRead(name, input)) return false
+  // Pure navigation / shell bookkeeping is neither.
+  if (cmd && isNavOnly(cmd) && !/https?:\/\//i.test(inStr)) return false
+  const nm = String(name || "")
+  const blob = (nm + " " + inStr + " " + String(output || "")).slice(0, 4000)
+  // Web/network/browser tooling.
+  if (TARGET_NAME_RE.test(nm) && TARGET_TOOL_RE.test(blob)) return true
+  // Output that plainly looks like an HTTP response.
+  if (/HTTP\/\d|\bset-cookie\b|<html|<!doctype|\b\d{3}\s+(OK|Found|Moved|Internal Server Error|Not Found|Forbidden)\b/i.test(String(output || "").slice(0, 4000))) return true
+  // Domain-agnostic: any substantive, non-archive shell/file/tool action over the target counts as
+  // hunting work (reading/grepping target code, forge/hardhat/slither/cast, a PoC script, a test run).
+  if (TARGET_NAME_RE.test(nm) && (cmd || (input && (input.filePath || input.path || input.pattern)))) return true
+  return false
 }
 // Did this tool call READ the offline archive (a grep/cat/read/find over repo-extracts / the
 // archive root, or any file path under it)? This is how we deterministically know the subagent
@@ -848,7 +869,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v36 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v37 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -1091,6 +1112,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v36 ms=" + POLL_MS)
+    log("polling started v37 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
