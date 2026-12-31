@@ -1,4 +1,4 @@
-import { _test } from "../index.js"
+import { _test } from "../core.js"
 const { parseLedger, checkContract, decide, plan, getGoal, isGiveup, sendWithFallback, shouldEarlySkip, checkRequestLog } = _test
 
 let pass = 0, fail = 0
@@ -305,9 +305,22 @@ ok(asstReasoning({content:[{type:"text",text:"hi"}]}) === "", "non-reasoning con
 // static nudge no longer hardcodes repo-extracts (reviewMessage("") falls back to NUDGE_TEXT)
 ok(!/repo-extracts/.test(reviewMessage("", "missing", "find reentrancy").text), "static nudge is archive-neutral (no hardcoded repo-extracts)")
 
-console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
-process.exit(fail ? 1 : 0)
-
 console.log("# archive-blind LLM-authored prompt (varied, guard-only)")
 { const p=_test.buildArchiveBlindPrompt("find RCE", ["shell curl https://t/x","read Vault.sol"], 9)
   ok(/do NOT name any file/i.test(p) && /recent actions/i.test(p) && /curl/.test(p), "archive-blind prompt is guard-only + shows the agent's own recent actions") }
+
+console.log("# GUARD-CONTROL: operator policy channel")
+{ const { getControlPolicies, withPolicy } = _test
+  const items = [
+    { type: "user", id: "u1", text: "hey guard, how's it going?" },
+    { type: "assistant", id: "a1", content: [{ type: "text", text: "fine" }] },
+    { type: "user", id: "u2", text: "POLICY: judge harder — reject any turn that only reads code without a payload" },
+    { type: "user", id: "u3", text: "/guard focus on auth-bypass this session" },
+  ]
+  const pols = getControlPolicies(items)
+  ok(pols.length === 2 && /judge harder/.test(pols[0].text) && /auth-bypass/.test(pols[1].text), "getControlPolicies extracts POLICY: and /guard lines, ignores chit-chat")
+  // withPolicy prepends when a policy file exists; with none it returns the prompt unchanged
+  ok(withPolicy("JUDGE PROMPT") === "JUDGE PROMPT" || /OPERATOR STANDING POLICY/.test(withPolicy("JUDGE PROMPT")), "withPolicy is a no-op without policy, or prepends the policy header") }
+
+console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
+process.exit(fail ? 1 : 0)
