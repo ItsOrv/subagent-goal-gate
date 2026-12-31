@@ -322,5 +322,34 @@ console.log("# GUARD-CONTROL: operator policy channel")
   // withPolicy prepends when a policy file exists; with none it returns the prompt unchanged
   ok(withPolicy("JUDGE PROMPT") === "JUDGE PROMPT" || /OPERATOR STANDING POLICY/.test(withPolicy("JUDGE PROMPT")), "withPolicy is a no-op without policy, or prepends the policy header") }
 
+console.log("# archive reminder cadence (every N responses, mandatory)")
+{ const { archiveReminderDue } = _test
+  ok(archiveReminderDue({ respSinceArchive: 5 }, 5) === true, "reminder due at exactly N responses without a folder consult")
+  ok(archiveReminderDue({ respSinceArchive: 4 }, 5) === false, "reminder NOT due before N responses")
+  ok(archiveReminderDue({ respSinceArchive: 9 }, 5) === true, "reminder still due past N (never silently skipped)")
+  ok(archiveReminderDue({}, 5) === false, "no reminder when counter unset") }
+
+console.log("# provider failure recovery throttle")
+{ const { recoverDue } = _test
+  ok(recoverDue({}, 9_999_999) === true, "recovery fires the first time a turn fails")
+  ok(recoverDue({ lastRecoverTs: 1000 }, 1000 + 2000) === false, "recovery throttled inside RECOVER_MS")
+  ok(recoverDue({ lastRecoverTs: 1000 }, 1000 + 60000) === true, "recovery fires again after the throttle window")
+  const rp = _test.buildRecoveryPrompt("find RCE", "429 capacity")
+  ok(/provider/i.test(rp) && /GOAL/.test(rp) && /do NOT name a file/i.test(rp) && /Vary your wording/i.test(rp), "recovery prompt is guard-only, mentions the error, asks to vary wording") }
+
+console.log("# duplicate-message guard")
+{ const { normalizeBody, isDuplicateBody, rememberBody } = _test
+  const a = "⚡ SUBAGENT-GOAL-GATE: go mine the folder\n[gate-ref 3-ab12cd]"
+  const b = "❌ GATE-WATCH: go mine the folder\n[gate-ref 9-zz99]"   // same core, different header+ref
+  ok(normalizeBody(a) === normalizeBody(b), "normalizeBody strips header + gate-ref so same core compares equal")
+  let recent = rememberBody([], a)
+  ok(isDuplicateBody(recent, b) === true, "a message with the same core as a recent send is a duplicate")
+  ok(isDuplicateBody(recent, "⚡ SUBAGENT-GOAL-GATE: pursue the signal you dropped") === false, "a genuinely different message is not a duplicate")
+  recent = rememberBody(recent, "second message")
+  recent = rememberBody(recent, a)   // re-send moves it to front, no duplicate entry
+  ok(recent.filter(x => x === normalizeBody(a)).length === 1, "rememberBody dedups its own store")
+  let r2 = []; for (let i = 0; i < 20; i++) r2 = rememberBody(r2, "msg " + i)
+  ok(r2.length <= 12, "rememberBody caps the recent store") }
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

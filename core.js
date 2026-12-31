@@ -417,6 +417,50 @@ const ARCHIVE_PUSH_CAP = 3               // after this many "go back to the fold
                                          // find, STOP insisting — a genuine no-find must not become a
                                          // dead-end loop (the subagent may truly have nothing applicable)
 const TOOL_OUT_CAP = 2500                // truncate a tool output fed to the judge
+
+// ── archive reminder cadence (operator spec): mandatory folder-reference check every N server
+// responses, not capped. A "server response" = one completed sub-agent turn. If N responses pass
+// with no archive consult, the guard MUST remind (LLM-authored, varied). ─────────────────────────
+const ARCHIVE_EVERY = Math.max(1, parseInt(process.env.SUBAGENT_GATE_ARCHIVE_EVERY || "5", 10) || 5)
+// due when this many responses have elapsed since the last archive consult (or since the last reminder)
+function archiveReminderDue(st, every = ARCHIVE_EVERY) { return (st.respSinceArchive || 0) >= every }
+
+// ── provider/capacity failure recovery: a sub-agent whose turn FAILED must be told to continue fast,
+// so a 10h+ hunt never dies on a transient provider error. Throttled, never capped. ───────────────
+const RECOVER_MS = Math.max(2000, parseInt(process.env.SUBAGENT_GATE_RECOVER_MS || "8000", 10) || 8000)
+function recoverDue(st, now) { return (now - (st.lastRecoverTs || 0)) > RECOVER_MS }
+// Prompt the reviewer LLM to author a short, varied "keep going after a provider error" nudge.
+function buildRecoveryPrompt(goal, errText) {
+  return [
+    "You are a GUARD watching ONE bug-hunting sub-agent. Its last turn FAILED with a provider/capacity",
+    "error (not its own mistake): " + (String(errText || "provider error").slice(0, 200)),
+    "Its GOAL (context only — do NOT re-plan it, do NOT name a file/payload/technique/next step): " + (goal || "(none)"),
+    "Write ONE short sentence, addressed as 'you', telling it the error was transient and to resume its",
+    "own last step and keep pursuing the GOAL — nothing else. No preamble, no headings, no fences.",
+    "Vary your wording so it never reads identical to an earlier message.",
+  ].join("\n")
+}
+
+// ── duplicate guard: the operator forbids ANY repeated/identical message. We normalise a message to
+// its semantic core (drop the rotating header, escalation clause and [gate-ref ...] tag, lowercase,
+// collapse whitespace/punctuation) and refuse to send one whose core matches a recent send. ───────
+function normalizeBody(text) {
+  let s = String(text || "")
+    .replace(/\[gate-ref[^\]]*\]/gi, " ")                         // drop the unique ref tag
+    .replace(/[❌⚡▶↻✅]/g, " ")                                   // drop emoji
+    .replace(/^\s*[A-Za-z][\w-]*(\s*\([^)]*\))?\s*:\s*/, " ")      // drop a leading "HEADER (...)?:" label
+  return s.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, " ").trim()
+}
+function isDuplicateBody(recent, text) {
+  const n = normalizeBody(text); if (!n) return false
+  return (recent || []).some(r => r === n)
+}
+function rememberBody(recent, text, cap = 12) {
+  const n = normalizeBody(text); if (!n) return recent || []
+  const next = [n, ...((recent || []).filter(r => r !== n))]
+  return next.slice(0, cap)
+}
+
 // Stringify a tool part's output/content (shape varies: string | {text} | array of parts).
 function toolTextOf(x) {
   if (x == null) return ""
@@ -665,7 +709,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, archiveReminderDue, recoverDue, buildRecoveryPrompt, normalizeBody, isDuplicateBody, rememberBody }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -1191,4 +1235,6 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
+  archiveReminderDue, recoverDue, buildRecoveryPrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }

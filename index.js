@@ -27,7 +27,23 @@ const {
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT,
   addPolicy, operatorPolicy, GUARD_CONTROL_TITLE,
   ARCH_ROOT, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_PUSH_CAP, CONTINUE_MS,
+  archiveReminderDue, recoverDue, buildRecoveryPrompt,
+  normalizeBody, isDuplicateBody, rememberBody, ARCHIVE_EVERY, RECOVER_MS,
 } = _infra
+
+// Operator red line: NEVER send a duplicate message. decorateNudge already guarantees byte-uniqueness;
+// this guards the SEMANTIC body. LLM-authored sends vary on their own; if a body still matches a recent
+// send we append a short neutral disambiguator (adds no new directive). Every send is recorded.
+const VARY = ["(still open — keep at it)", "(this remains true)", "(flagging again)", "(not resolved yet)",
+  "(same point, do not skip it)", "(repeating because it still stands)"]
+async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
+  let b = String(body || "")
+  if (isDuplicateBody(st.sentBodies, b)) b = b + " " + VARY[Math.max(0, counter) % VARY.length]
+  st.sentBodies = rememberBody(st.sentBodies, b)
+  const r = await steer(ctx, sessionID, decorateNudge(b, counter, Date.now()), delivery)
+  persist(g)
+  return r
+}
 
 const VERSION = "v40"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
@@ -110,8 +126,8 @@ async function onToolResult(ctx, e) {
   const subgoal = getSubgoal(items)
   if (subgoal && subgoal.id !== st.lastSubgoalId) {
     st.lastSubgoalId = subgoal.id; st.activeSubgoal = subgoal.text; st.respSteers++
-    const r = await steer(ctx, sessionID, decorateNudge("✅ SUBAGENT-GOAL-GATE: operator directive — do this now, above routine work: " + subgoal.text, st.respSteers, Date.now()))
-    log("SUBGOAL-SET", sessionID.slice(0, 14), "via", r.via); persist(g); return
+    const r = await send(ctx, g, st, sessionID, "✅ SUBAGENT-GOAL-GATE: operator directive — do this now, above routine work: " + subgoal.text, st.respSteers)
+    log("SUBGOAL-SET", sessionID.slice(0, 14), "via", r.via); return
   }
 
   const evs = extractToolEvents(items)
@@ -138,7 +154,7 @@ async function onToolResult(ctx, e) {
       if (!directive) { log("resp-signal-unconfirmed", sessionID.slice(0, 14), "kind", det.kind); persist(g); return }
     } else directive = det.directive
     st.respSteers++
-    const r = await steer(ctx, sessionID, decorateNudge("⚡ SUBAGENT-GOAL-GATE (signal:" + det.kind + "): " + directive, st.respSteers, Date.now()))
+    const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (signal:" + det.kind + "): " + directive, st.respSteers)
     st.lastRespSteerTs = Date.now()
     log("RESP-STEER", sessionID.slice(0, 14), "kind", det.kind, "src", canLlm ? "llm" : "det", "via", r.via); persist(g); return
   }
@@ -155,9 +171,9 @@ async function onToolResult(ctx, e) {
     const src = directive ? "llm" : "static"
     if (!directive) directive = buildArchiveDirective(goal, stale.targetsSinceArchive)
     st.respSteers++; st.archivePushes++
-    const r = await steer(ctx, sessionID, decorateNudge("⚡ SUBAGENT-GOAL-GATE (archive-blind): " + directive, st.respSteers, Date.now()))
+    const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (archive-blind): " + directive, st.respSteers)
     st.lastRespSteerTs = Date.now()
-    log("RESP-STEER", sessionID.slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "push", st.archivePushes, "src", src, "via", r.via); persist(g); return
+    log("RESP-STEER", sessionID.slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "push", st.archivePushes, "src", src, "via", r.via); return
   }
 
   // 3) otherwise let the LLM judge this one response (operator-subgoal aware), guard-only
@@ -168,7 +184,7 @@ async function onToolResult(ctx, e) {
       if (jr.steer && jr.directive) {
         st.respSteers++
         const tag = st.activeSubgoal ? "⚡ SUBAGENT-GOAL-GATE (operator): " : "⚡ SUBAGENT-GOAL-GATE: "
-        const r = await steer(ctx, sessionID, decorateNudge(tag + jr.directive, st.respSteers, Date.now()))
+        const r = await send(ctx, g, st, sessionID, tag + jr.directive, st.respSteers)
         st.lastRespSteerTs = Date.now()
         log("RESP-STEER", sessionID.slice(0, 14), "kind", st.activeSubgoal ? "subgoal" : "judge", "via", r.via)
       }
@@ -205,6 +221,24 @@ async function onTurnEnd(ctx, event) {
   g.latest.set(sessionID, event.id)
   if (await handleControl(ctx, g, sessionID)) return   // GUARD-CONTROL channel, not a governed subagent
   if (!(await isGoverned(ctx, g, sessionID))) return
+
+  // provider/capacity FAILURE → re-wake the SAME subagent fast so a 10h+ hunt never dies on it.
+  // Throttled by RECOVER_MS, never capped. (interrupted/superseded/shutdown already returned above.)
+  if (event.type === "session.execution.failed" ||
+      (event.type === "session.execution.interrupted" && !["superseded", "shutdown"].includes(event.data?.reason))) {
+    const st = slot(g, sessionID)
+    if (!recoverDue(st, Date.now())) return
+    st.lastRecoverTs = Date.now(); st.recovers = (st.recovers || 0) + 1
+    const goal = getGoal(await sessContext(ctx, sessionID)) || st.goal || ""
+    const errText = String(event.data?.error?.message || event.data?.error || event.data?.reason || "provider error")
+    let msg = "↻ SUBAGENT-GOAL-GATE: your last turn hit a provider/capacity error — not your fault and NOT a stop. Resume your own last step and keep pursuing your GOAL; do not abandon the hunt."
+    if (reviewModel() && reviewer(ctx) && !scriptMode()) {
+      try { const c = await withTimeout(reviewer(ctx)(reviewModel(), withPolicy(buildRecoveryPrompt(goal, errText))), REVIEW_TIMEOUT_MS); if (c && String(c).trim().length >= 12) msg = "↻ SUBAGENT-GOAL-GATE: " + String(c).trim() } catch {}
+    }
+    const r = await send(ctx, g, st, sessionID, msg, st.recovers, "queue")
+    log("RECOVER", sessionID.slice(0, 14), "n", st.recovers, "err", errText.slice(0, 40), "via", r.via); return
+  }
+
   await new Promise(r => setTimeout(r, SETTLE_MS))
   if (g.latest.get(sessionID) !== event.id) return
   if (event.type !== "session.execution.succeeded") return
@@ -218,6 +252,12 @@ async function onTurnEnd(ctx, event) {
   if (isStopDeclaration(text)) return
   const positive = hasPositiveFinding(text)
 
+  // response accounting for the mandatory folder-reference cadence (operator spec: every ARCHIVE_EVERY)
+  st.respCount = (st.respCount || 0) + 1
+  const turnStale = archiveStaleness(extractToolEvents(items))
+  if (turnStale.everTouched && turnStale.targetsSinceArchive === 0) st.archiveMark = st.respCount  // consulted this turn
+  st.respSinceArchive = st.respCount - (st.archiveMark || 0)
+
   if (isGiveup(text) && !positive) {
     st.nudges++
     const reason = "a 'no bug / nothing exploitable' conclusion is NOT accepted and does NOT end the hunt — you may not stop until you FIND and PROVE a concrete vulnerability. Keep going: mine the research folder for the technique and build the proof."
@@ -225,16 +265,30 @@ async function onTurnEnd(ctx, event) {
     if (reviewModel() && reviewer(ctx) && !scriptMode()) {
       try { const c = await withTimeout(reviewer(ctx)(reviewModel(), withPolicy(buildReviewPrompt(goal, text, reason))), REVIEW_TIMEOUT_MS); if (c) { const rm2 = reviewMessage(c, reason, goal); if (rm2.usedLlm) msg = rm2.text } } catch {}
     }
-    const r = await steer(ctx, sessionID, decorateNudge(msg, st.nudges, Date.now()), "queue")
-    log("NO-QUIT", sessionID.slice(0, 14), "nudge", st.nudges, "via", r.via); persist(g); return
+    const r = await send(ctx, g, st, sessionID, msg, st.nudges, "queue")
+    log("NO-QUIT", sessionID.slice(0, 14), "nudge", st.nudges, "via", r.via); return
   }
   if (GATE_DONE_RE.test(text)) { log("DONE", sessionID.slice(0, 14), positive ? "positive" : "non-giveup"); return }
 
+  // MANDATORY folder-reference reminder: every ARCHIVE_EVERY server responses with no archive consult,
+  // the guard must remind (LLM-authored & varied, guard-only). Not capped — operator requires it always.
+  if (turnStale.everTouched && archiveReminderDue(st)) {
+    let directive = buildArchiveDirective(goal, turnStale.targetsSinceArchive)
+    if (reviewModel() && reviewer(ctx) && !scriptMode()) {
+      const recent = extractToolEvents(items).slice(-6).map(x => (x.name || "tool") + " " + toolTextOf(x.input)).filter(Boolean)
+      try { const v = await withTimeout(reviewer(ctx)(reviewModel(), withPolicy(buildArchiveBlindPrompt(goal, recent, st.respSinceArchive))), REVIEW_TIMEOUT_MS); if (v && String(v).trim().length >= 20) directive = String(v).trim() } catch {}
+    }
+    st.archiveMark = st.respCount; st.respSinceArchive = 0; st.reminders = (st.reminders || 0) + 1
+    const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (folder-check · " + st.respCount + " responses in): " + directive, st.reminders, "queue")
+    log("ARCHIVE-REMIND", sessionID.slice(0, 14), "every", ARCHIVE_EVERY, "resp", st.respCount, "via", r.via); return
+  }
+
   if (continueDue(st, Date.now())) {
     st.continues++; st.lastContinueTs = Date.now()
-    const r = await steer(ctx, sessionID, decorateNudge("▶ SUBAGENT-GOAL-GATE: that finding is logged — the hunt is NOT over. Find the next issue, keep mining the research folder, and stop only when you write SUBAGENT-DONE with full proof.", st.continues, Date.now()), "queue")
-    log("CONTINUE", sessionID.slice(0, 14), "n", st.continues, "via", r.via); persist(g)
+    const r = await send(ctx, g, st, sessionID, "▶ SUBAGENT-GOAL-GATE: that finding is logged — the hunt is NOT over. Find the next issue, keep mining the research folder, and stop only when you write SUBAGENT-DONE with full proof.", st.continues, "queue")
+    log("CONTINUE", sessionID.slice(0, 14), "n", st.continues, "via", r.via)
   }
+  persist(g)
 }
 
 // ── plugin entry (v2 setup) ───────────────────────────────────────────────────────────────────────
