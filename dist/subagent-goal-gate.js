@@ -423,6 +423,43 @@ const TOOL_OUT_CAP = 2500                // truncate a tool output fed to the ju
 // ── folder reminder cadence (operator spec): remind on every ARCHIVE_EVERY target actions in a row
 // without a folder consult. Never capped; a consult resets the count. ─────────────────────────────
 const ARCHIVE_EVERY = Math.max(1, parseInt(E.SUBAGENT_GATE_ARCHIVE_EVERY || "5", 10) || 5)
+const AUDIT_EVERY = Math.max(1, parseInt(E.SUBAGENT_GATE_AUDIT_EVERY || "4", 10) || 4)
+// Full monitoring from the GATE's own view (never trusts a file the sub-agent writes): classify every
+// tool call the gate captured into a target action or a genuine folder read, keeping a short label and
+// the size of each archive read so a token 1-line open can be told apart from real use.
+function classifyActions(events) {
+  const out = []
+  for (const e of (events || [])) {
+    const label = (e.name || "tool") + " " + String(e.input?.command || e.input?.url || e.input?.filePath || e.input?.path || e.input?.pattern || JSON.stringify(e.input || {})).slice(0, 180)
+    if (isArchiveRead(e.name, e.input)) out.push({ kind: "folder", label, bytes: (toolTextOf(e.output) || "").length })
+    else if (isTargetTool(e.name, e.input, e.output)) out.push({ kind: "target", label })
+  }
+  return out
+}
+// Prompt the guard to AUDIT the last N real actions and decide if the folder was genuinely used. The
+// actions are gate-captured, so they cannot be faked by the sub-agent. Returns OK (silent) or a warning.
+function buildFolderAuditPrompt(goal, actions, archiveMarkers, previous = []) {
+  return [
+    "You are a GUARD watching ONE bug-hunting sub-agent. These are its last actions, captured by the gate",
+    "itself (it CANNOT fake them). Each is either TARGET work (a request/probe against the target) or FOLDER",
+    "(a read of the offline research archive at " + ARCH_ROOT + ", with the bytes it actually read).",
+    "Actions (oldest first):",
+    actions.map((a, idx) => "  " + (idx + 1) + ") " + a.kind.toUpperCase() + (a.kind === "folder" ? " [" + a.bytes + " bytes]" : "") + ": " + a.label).join("\n"),
+    "",
+    "The operator's rule: in each run of target actions the sub-agent MUST genuinely consult that folder to",
+    "find a matching script/technique/payload — not skip it, and not fake it with a tiny token read (a few",
+    "hundred bytes it never uses). Judge ONLY the actions above.",
+    "If it genuinely opened and used the folder here, reply with exactly: OK",
+    "Otherwise write 2-3 short sentences, addressed as 'you': state the reason (how many target actions it ran,",
+    "that it did not genuinely use the folder, quote ONE of its own actions), and tell it to go into the folder",
+    "now, find the matching technique, and record which file it used. This is the operator's mandatory order.",
+    ...(previous.length ? ["Do NOT reuse the wording or structure of these earlier warnings:",
+      ...previous.slice(0, 5).map(p => "  - " + String(p).slice(0, 160))] : []),
+    "NEVER name a file/path/payload/technique or a next step, and never pull it off its own path. No preamble,",
+    "no headings, no fences. Vary your wording.",
+  ].join("\n")
+}
+
 function folderReminderDue(stale, st, every = ARCHIVE_EVERY) {
   const n = stale.targetsSinceArchive || 0
   if (n < (st.folderRemindedAt || 0)) st.folderRemindedAt = 0
@@ -730,7 +767,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, folderReminderDue, folderOnly, recoverDelay, isStopOrder, buildResumePrompt, normalizeBody, isDuplicateBody, rememberBody }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt, normalizeBody, isDuplicateBody, rememberBody }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -1257,13 +1294,13 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
-  folderReminderDue, folderOnly, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
   normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }
 
 
 // ===== event-driven runtime (index.js) =====
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v42).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v43).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -1317,7 +1354,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v42"
+const VERSION = "v43"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",
@@ -1411,35 +1448,40 @@ async function onToolResult(ctx, e) {
   }
   if (!fresh.length) return
   st.lastJudgedToolId = fresh[fresh.length - 1].id
-  const stale = archiveStaleness(evs), remind = folderReminderDue(stale, st)
-  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
 
   const rv = reviewer(ctx), rm = reviewModel()
   const canLlm = !!(rm && rv) && !scriptMode()
+  const acts = classifyActions(evs)
+  const targetCount = acts.filter(a => a.kind === "target").length
 
-  // 1) folder reminder: goes first so an unconfirmed signal can never starve it
-  if (remind) {
-    st.folderRemindedAt = stale.targetsSinceArchive; st.lastRespSteerTs = Date.now()
-    let directive = null
-    if (canLlm) {
-      const recent = fresh.map(x => (x.name || "tool") + " " + (x.input?.command || x.input?.url || JSON.stringify(x.input || {}))).filter(Boolean)
-      for (let k = 0; k < 2 && !directive; k++) {
-        try {
-          const v = String(await withTimeout(rv(rm, withPolicy(buildArchiveBlindPrompt(goal, recent, stale.targetsSinceArchive, st.sentBodies || []))), REVIEW_TIMEOUT_MS) || "").trim()
-          const full = "⚡ SUBAGENT-GOAL-GATE (folder): " + v + " (" + ARCH_ROOT + ")"
-          if (v.length >= 20 && !isDuplicateBody(st.sentBodies, full)) directive = v + " (" + ARCH_ROOT + ")"
-        } catch {}
-      }
+  // FULL-MONITORING folder audit (operator spec): every AUDIT_EVERY target actions the GATE ITSELF saw,
+  // hand the REAL captured actions to the guard LLM, which decides whether the folder was genuinely used
+  // (a token few-hundred-byte open can't fool it) and warns with a reason — never trusting any file the
+  // sub-agent writes. This is the primary folder watch.
+  if (canLlm && targetCount - (st.auditMark || 0) >= AUDIT_EVERY) {
+    const since = targetCount - (st.auditMark || 0)
+    const window = acts.slice(-(since + 4))
+    st.auditMark = targetCount; st.lastRespSteerTs = Date.now()
+    let warn = null
+    for (let k = 0; k < 2 && !warn; k++) {
+      try {
+        const v = String(await withTimeout(rv(rm, withPolicy(buildFolderAuditPrompt(goal, window, null, st.sentBodies || []))), REVIEW_TIMEOUT_MS) || "").trim()
+        if (/^ok\b/i.test(v) || v.length < 20) { warn = "__ok__"; break }
+        const full = "⚡ SUBAGENT-GOAL-GATE (folder): " + v + " (" + ARCH_ROOT + ")"
+        if (!isDuplicateBody(st.sentBodies, full)) warn = v + " (" + ARCH_ROOT + ")"
+      } catch {}
     }
-    const src = directive ? "llm" : "static"
-    if (!directive) directive = buildArchiveDirective(goal, stale.targetsSinceArchive)
-    st.respSteers++
-    const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (folder): " + directive, st.respSteers)
-    log("FOLDER-REMIND", sessionID.slice(0, 14), "n", stale.targetsSinceArchive, "src", src, "via", r.via); return
+    if (warn && warn !== "__ok__") {
+      st.respSteers++
+      const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (folder): " + warn, st.respSteers)
+      log("FOLDER-AUDIT", sessionID.slice(0, 14), "targets", targetCount, "warn", "via", r.via); return
+    }
+    log("FOLDER-AUDIT", sessionID.slice(0, 14), "targets", targetCount, "ok"); persist(g); return
   }
-  if (folderOnly(operatorPolicy())) { persist(g); return }
+  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
+  if (folderOnly(operatorPolicy())) { persist(g); return }   // folder-only mode: audit above is the whole job
 
-  // 2) deterministic strong-signal scan → LLM confirms real + on-goal (session-scoped) before steering
+  // deterministic strong-signal scan → LLM confirms real + on-goal (session-scoped) before steering
   let ev = fresh[fresh.length - 1], det = { signal: false }
   for (const x of fresh) { const d = detectStrongSignal(x, goal); if (d.signal) { ev = x; det = d; break } }
   if (det.signal) {

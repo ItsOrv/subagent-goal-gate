@@ -1,4 +1,4 @@
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v42).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v43).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -27,7 +27,7 @@ const {
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT,
   addPolicy, operatorPolicy, GUARD_CONTROL_TITLE,
   ARCH_ROOT, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, CONTINUE_MS,
-  folderReminderDue, folderOnly, recoverDelay, isStopOrder, buildResumePrompt,
+  folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt,
   normalizeBody, isDuplicateBody, rememberBody, ARCHIVE_EVERY, RECOVER_MS,
 } = _infra
 
@@ -69,7 +69,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v42"
+const VERSION = "v43"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",
@@ -163,35 +163,40 @@ async function onToolResult(ctx, e) {
   }
   if (!fresh.length) return
   st.lastJudgedToolId = fresh[fresh.length - 1].id
-  const stale = archiveStaleness(evs), remind = folderReminderDue(stale, st)
-  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
 
   const rv = reviewer(ctx), rm = reviewModel()
   const canLlm = !!(rm && rv) && !scriptMode()
+  const acts = classifyActions(evs)
+  const targetCount = acts.filter(a => a.kind === "target").length
 
-  // 1) folder reminder: goes first so an unconfirmed signal can never starve it
-  if (remind) {
-    st.folderRemindedAt = stale.targetsSinceArchive; st.lastRespSteerTs = Date.now()
-    let directive = null
-    if (canLlm) {
-      const recent = fresh.map(x => (x.name || "tool") + " " + (x.input?.command || x.input?.url || JSON.stringify(x.input || {}))).filter(Boolean)
-      for (let k = 0; k < 2 && !directive; k++) {
-        try {
-          const v = String(await withTimeout(rv(rm, withPolicy(buildArchiveBlindPrompt(goal, recent, stale.targetsSinceArchive, st.sentBodies || []))), REVIEW_TIMEOUT_MS) || "").trim()
-          const full = "⚡ SUBAGENT-GOAL-GATE (folder): " + v + " (" + ARCH_ROOT + ")"
-          if (v.length >= 20 && !isDuplicateBody(st.sentBodies, full)) directive = v + " (" + ARCH_ROOT + ")"
-        } catch {}
-      }
+  // FULL-MONITORING folder audit (operator spec): every AUDIT_EVERY target actions the GATE ITSELF saw,
+  // hand the REAL captured actions to the guard LLM, which decides whether the folder was genuinely used
+  // (a token few-hundred-byte open can't fool it) and warns with a reason — never trusting any file the
+  // sub-agent writes. This is the primary folder watch.
+  if (canLlm && targetCount - (st.auditMark || 0) >= AUDIT_EVERY) {
+    const since = targetCount - (st.auditMark || 0)
+    const window = acts.slice(-(since + 4))
+    st.auditMark = targetCount; st.lastRespSteerTs = Date.now()
+    let warn = null
+    for (let k = 0; k < 2 && !warn; k++) {
+      try {
+        const v = String(await withTimeout(rv(rm, withPolicy(buildFolderAuditPrompt(goal, window, null, st.sentBodies || []))), REVIEW_TIMEOUT_MS) || "").trim()
+        if (/^ok\b/i.test(v) || v.length < 20) { warn = "__ok__"; break }
+        const full = "⚡ SUBAGENT-GOAL-GATE (folder): " + v + " (" + ARCH_ROOT + ")"
+        if (!isDuplicateBody(st.sentBodies, full)) warn = v + " (" + ARCH_ROOT + ")"
+      } catch {}
     }
-    const src = directive ? "llm" : "static"
-    if (!directive) directive = buildArchiveDirective(goal, stale.targetsSinceArchive)
-    st.respSteers++
-    const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (folder): " + directive, st.respSteers)
-    log("FOLDER-REMIND", sessionID.slice(0, 14), "n", stale.targetsSinceArchive, "src", src, "via", r.via); return
+    if (warn && warn !== "__ok__") {
+      st.respSteers++
+      const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (folder): " + warn, st.respSteers)
+      log("FOLDER-AUDIT", sessionID.slice(0, 14), "targets", targetCount, "warn", "via", r.via); return
+    }
+    log("FOLDER-AUDIT", sessionID.slice(0, 14), "targets", targetCount, "ok"); persist(g); return
   }
-  if (folderOnly(operatorPolicy())) { persist(g); return }
+  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
+  if (folderOnly(operatorPolicy())) { persist(g); return }   // folder-only mode: audit above is the whole job
 
-  // 2) deterministic strong-signal scan → LLM confirms real + on-goal (session-scoped) before steering
+  // deterministic strong-signal scan → LLM confirms real + on-goal (session-scoped) before steering
   let ev = fresh[fresh.length - 1], det = { signal: false }
   for (const x of fresh) { const d = detectStrongSignal(x, goal); if (d.signal) { ev = x; det = d; break } }
   if (det.signal) {

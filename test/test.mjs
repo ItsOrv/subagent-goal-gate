@@ -354,5 +354,18 @@ console.log("# duplicate-message guard")
   let r2 = []; for (let i = 0; i < 20; i++) r2 = rememberBody(r2, "msg " + i)
   ok(r2.length <= 12, "rememberBody caps the recent store") }
 
+console.log("# full-monitoring folder audit (gate-captured actions, token read not trusted)")
+{ const { classifyActions, buildFolderAuditPrompt, AUDIT_EVERY } = _test
+  const evs = [
+    { name: "shell", input: { command: "curl -s https://t/a" }, output: "HTTP/1.1 200 OK" },
+    { name: "read", input: { path: "C:/x/security-archive-complete-2026-12-20/sqli.md" }, output: "x".repeat(40) },
+    { name: "shell", input: { command: "python probe.py https://t/b" }, output: "ok" },
+  ]
+  const acts = classifyActions(evs)
+  ok(acts.length === 3 && acts[0].kind === "target" && acts[1].kind === "folder" && acts[1].bytes === 40 && acts[2].kind === "target", "classifier splits target vs folder from gate-captured calls and records archive read size")
+  ok(typeof AUDIT_EVERY === "number" && AUDIT_EVERY >= 1, "audit cadence is a positive integer")
+  const p = buildFolderAuditPrompt("find sqli", acts, null, ["old warning"])
+  ok(/CANNOT fake/.test(p) && /\[40 bytes\]/.test(p) && /reply with exactly: OK/i.test(p) && /NEVER name a file/.test(p) && /Do NOT reuse/.test(p), "audit prompt shows gate-captured actions with read sizes, allows OK, stays guard-only, avoids repeats") }
+
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
