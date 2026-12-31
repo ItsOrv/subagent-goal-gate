@@ -307,3 +307,7 @@ ok(!/repo-extracts/.test(reviewMessage("", "missing", "find reentrancy").text), 
 
 console.log(`\nRESULT: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
+
+console.log("# archive-blind LLM-authored prompt (varied, guard-only)")
+{ const p=_test.buildArchiveBlindPrompt("find RCE", ["shell curl https://t/x","read Vault.sol"], 9)
+  ok(/do NOT name any file/i.test(p) && /recent actions/i.test(p) && /curl/.test(p), "archive-blind prompt is guard-only + shows the agent's own recent actions") }

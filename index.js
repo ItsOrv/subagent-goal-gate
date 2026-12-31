@@ -470,6 +470,26 @@ function buildArchiveDirective(goal, n) {
   // archive and let the subagent pick the entry that fits its own GOAL's bug class.
   return "You have run " + n + " probes/requests at the target WITHOUT once consulting the offline research archive at " + ARCH_ROOT + ". That folder is NOT information about the target — it is a technique/vulnerability/payload library you must MINE and LEARN FROM, then apply to this target. Stop probing blindly: open the README / decision-map / vulnerability entry under " + ARCH_ROOT + " that matches your GOAL (for this GOAL: \"" + String(goal || "").slice(0, 120) + "\"), take the concrete technique/check/payload from it, and cite that exact on-disk file path in your VAR-LEDGER before your next probe."
 }
+// LLM-authored archive-blind nudge: the model is shown the subagent's OWN recent target actions and must
+// write a SHORT, SPECIFIC warning that (a) names what it actually just did, (b) says it skipped the
+// folder, (c) tells it to go mine the folder — in fresh wording each time (kills the identical-message
+// feel). Guard-only: it must NOT prescribe a file/payload/next-step. Returns a prompt for the reviewer.
+function buildArchiveBlindPrompt(goal, recentActions, n) {
+  return [
+    "You are a GUARD watching ONE bug-hunting sub-agent in real time. It has now made " + n + " probing",
+    "actions on the TARGET without opening the offline research FOLDER (a technique/payload library, NOT",
+    "target info) even once. Write a SHORT warning (1-2 sentences, addressed as 'you') that:",
+    "  1) names concretely what it has just been doing (quote one of its own recent actions),",
+    "  2) points out it has NOT gone to the folder to find the right technique for this,",
+    "  3) tells it to open the folder, learn the matching technique, and record which file it used.",
+    "Its GOAL (context only): " + String(goal || "").slice(0, 160),
+    "Its recent actions:",
+    recentActions.slice(0, 6).map((a, i) => "  - " + String(a).slice(0, 140)).join("\n"),
+    "HARD RULES: do NOT name any file/path/payload/technique or tell it the next step — that is the",
+    "sub-agent's job, and prescribing it would derail the hunt. Vary your wording from any previous",
+    "warning. Reply with ONLY the warning text — no preamble, no headings, no fences.",
+  ].join("\n")
+}
 // Pure: the per-response judge prompt. The model returns one line: "OK" or "STEER: <directive>".
 function buildResponseJudgePrompt(goal, ev) {
   return [
@@ -607,7 +627,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -869,7 +889,7 @@ async function startGate(ctx) {
     const persisted = loadState()
     const slot = (sid) => (persisted[sid] = persisted[sid] || { lastBadId: null, lastNudgeTs: 0, nudges: 0, lastPassId: null, lastPassSig: "", lastSeenId: null, pending: false, touched: Date.now() })
 
-    log("SETUP v37 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
+    log("SETUP v38 msg-mode=" + (scriptMode() ? "script" : "llm") + " entry=" + entry + " reviewer-api=" + reviewerApiName(ctx) + " keys=" + Object.keys(ctx || {}).join(","))
     // logfileOf: optional map session -> its archlog JSONL via v5_agents.json (agent -> folder V32\\<AGENT>).
     const logfileOf = {}
     try {
@@ -994,14 +1014,20 @@ async function startGate(ctx) {
                       log("RESP-STEER", String(sid).slice(0, 14), "kind", det.kind, "detail", String(det.detail || "").slice(0, 30), "confirmed", canJudge ? "llm" : "deterministic", "via", r.via, "sent=" + r.sent)
                       continue
                     } else if (archiveBlind) {
-                      // DETERMINISTIC: the subagent is probing the target without ever consulting the
-                      // archive. Force it to the folder — no dependence on the model's judgment.
-                      let directive = buildArchiveDirective(goal0, stale.targetsSinceArchive)
-                      if (canJudge) { llmCalls++; try { const v = await withTimeout(rv(rm0, buildSignalDirectivePrompt(goal0, ev, { kind: "archive-blind", detail: stale.targetsSinceArchive + " target requests, 0 archive reads" })), REVIEW_TIMEOUT_MS); const jr = parseJudge(v); if (jr.steer && jr.directive) directive = jr.directive } catch {} }
+                      // The subagent is probing the target without consulting the archive. The MESSAGE is
+                      // LLM-authored from its OWN recent actions (specific + varied every time), so it
+                      // never feels like a canned script. Static template only when the LLM is truly down.
+                      let directive = null, authored = "static"
+                      if (canJudge) {
+                        llmCalls++
+                        const recent = newTargets.map(e => (e.name || "tool") + " " + toolTextOf(e.input)).filter(Boolean)
+                        try { const v = await withTimeout(rv(rm0, buildArchiveBlindPrompt(goal0, recent, stale.targetsSinceArchive)), REVIEW_TIMEOUT_MS); if (v && String(v).trim().length >= 20) { directive = String(v).trim(); authored = "llm" } } catch {}
+                      }
+                      if (!directive) directive = buildArchiveDirective(goal0, stale.targetsSinceArchive)
                       st.respSteers = (st.respSteers || 0) + 1; st.archivePushes = (st.archivePushes || 0) + 1
                       const r = await sendWithFallback(sp, sid, decorateNudge("⚡ SUBAGENT-GOAL-GATE (live · archive-blind): " + directive, st.respSteers, Date.now()), "steer")
                       st.lastRespSteerTs = Date.now(); st.pending = true
-                      log("RESP-STEER", String(sid).slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "push", st.archivePushes, "via", r.via, "sent=" + r.sent)
+                      log("RESP-STEER", String(sid).slice(0, 14), "kind", "archive-blind", "n", stale.targetsSinceArchive, "push", st.archivePushes, "src", authored, "via", r.via, "sent=" + r.sent)
                       continue
                     } else {
                       // No blatant signal → ask the model. If an operator /subgoal is active, the
@@ -1112,6 +1138,6 @@ async function startGate(ctx) {
     } else { log("no-event-api (polling-only) ctx-keys=" + Object.keys(ctx || {}).join(",")) }
 
     handle.timer = setInterval(() => { if (!handle.disposed) void pollOnce().catch(() => {}) }, POLL_MS)
-    log("polling started v37 ms=" + POLL_MS)
+    log("polling started v38 ms=" + POLL_MS)
     return () => { handle.dispose(); log("disposed") }
 }
