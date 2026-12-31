@@ -845,7 +845,8 @@ function reviewer(ctx) {
     // prompt} is the one that actually reaches the model; the {model:{...}} / string-model shapes
     // are rejected by v2 validation. Keep the working shape FIRST, others as cross-version fallbacks.
     const attempts = [
-      { providerID, modelID, prompt },
+      { model: { providerID, id: modelID }, prompt },   // rune/runcomputer 2.6.7 build wants model.id
+      { providerID, modelID, prompt },                   // sst/opencode 2.6.7 build wants top-level
       { model: { providerID, modelID }, prompt },
       { model, prompt },
     ]
