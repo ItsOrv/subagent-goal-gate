@@ -255,7 +255,7 @@ ok(archiveStaleness(blindEvs).everTouched === false, "everTouched false when arc
 // an archive read resets the counter
 const mixed = [
   {name:"bash",input:{command:"curl http://t/?q=1"},output:"HTTP/1.1 200 OK"},
-  {name:"bash",input:{command:"grep xss repo-extracts/playbooks/xss-decision-map.md"},output:"payload: <svg onload>"},
+  {name:"bash",input:{command:"grep xss repo-extracts/playbooks/xss-decision-map.md"},output:("payload notes\n"+"<svg onload=alert(1)> and more technique detail\n".repeat(40))},
   {name:"bash",input:{command:"curl http://t/?q=2"},output:"HTTP/1.1 200 OK"},
 ]
 ok(archiveStaleness(mixed).targetsSinceArchive === 1, "archive read resets staleness (1 target after it)")
@@ -353,6 +353,19 @@ console.log("# duplicate-message guard")
   ok(recent.filter(x => x === normalizeBody(a)).length === 1, "rememberBody dedups its own store")
   let r2 = []; for (let i = 0; i < 20; i++) r2 = rememberBody(r2, "msg " + i)
   ok(r2.length <= 12, "rememberBody caps the recent store") }
+
+console.log("# byte-aware folder staleness (token read does not reset, substantial read does)")
+{ const { archiveStaleness } = _test
+  const A = "C:/x/security-archive-complete-2026-12-20/sqli.md"
+  const tok = [
+    { name: "shell", input: { command: "curl https://t/1" }, output: "HTTP 200" },
+    { name: "shell", input: { command: "curl https://t/2" }, output: "HTTP 200" },
+    { name: "read", input: { path: A }, output: "x".repeat(120) },            // token open
+    { name: "shell", input: { command: "curl https://t/3" }, output: "HTTP 200" },
+  ]
+  ok(archiveStaleness(tok).targetsSinceArchive === 3 && archiveStaleness(tok).everTouched === true, "a 120-byte token open does NOT reset the counter")
+  const real = [ ...tok.slice(0,2), { name: "read", input: { path: A }, output: "y".repeat(2000) }, tok[3] ]
+  ok(archiveStaleness(real).targetsSinceArchive === 1, "a substantial folder read DOES reset the counter") }
 
 console.log("# full-monitoring folder audit (gate-captured actions, token read not trusted)")
 { const { classifyActions, buildFolderAuditPrompt, AUDIT_EVERY } = _test

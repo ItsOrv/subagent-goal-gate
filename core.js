@@ -20,6 +20,8 @@ const ROOT = E.SUBAGENT_GATE_ROOT || "C:\\bug bounty"
 const HOME = E.SUBAGENT_GATE_HOME || E.USERPROFILE || E.HOME || E.HOMEPATH || ROOT
 const V32 = E.SUBAGENT_GATE_V32 || (HOME + "\\.subagent-gate")
 const LOG = V32 + "\\plugin-gate.log"
+const SENT_LOG = V32 + "\\plugin-gate.sent.log"   // full text of every message the gate sends (operator-visible)
+const ARCHIVE_MIN_BYTES = Math.max(0, parseInt((typeof process!=="undefined"&&process.env&&process.env.SUBAGENT_GATE_ARCHIVE_MIN_BYTES)||"400",10)||400)
 const ENABLE = V32 + "\\plugin-gate.enabled"
 // Operator STOP key (the user's own pause switch): while this file exists the gate stays alive and
 // keeps polling but sends NOTHING — no nudges, resumes or continues. Lets the user pause supervision
@@ -592,12 +594,22 @@ function isArchiveRead(name, input) {
 // it last consulted the archive. The user's core complaint: agents hammer the target for dozens of
 // requests without ever opening the folder. Returns {targetsSinceArchive, everTouched}.
 function archiveStaleness(events) {
-  let targetsSinceArchive = 0, everTouched = false, sawArchiveAfterTarget = true
+  let targetsSinceArchive = 0, everTouched = false
   for (const e of (events || [])) {
-    if (isArchiveRead(e.name, e.input)) { everTouched = true; targetsSinceArchive = 0 }
-    else if (isTargetTool(e.name, e.input, e.output)) { targetsSinceArchive++ }
+    // A folder read resets the counter ONLY if it is SUBSTANTIAL (>= ARCHIVE_MIN_BYTES). A token
+    // few-hundred-byte open to tick the box does NOT count as consulting the folder. Deterministic —
+    // no LLM judgement involved. The gate measures bytes it captured itself; the sub-agent can't fake it.
+    if (isArchiveRead(e.name, e.input)) {
+      everTouched = true
+      if ((toolTextOf(e.output) || "").length >= ARCHIVE_MIN_BYTES) targetsSinceArchive = 0
+    } else if (isTargetTool(e.name, e.input, e.output)) { targetsSinceArchive++ }
   }
   return { targetsSinceArchive, everTouched }
+}
+// Append the full text of a sent message to the operator-visible sent-log, so the operator can watch
+// exactly what each sub-agent received and confirm the LLM is writing them.
+function logSent(sessionID, text) {
+  try { appendFileSync(fsp(SENT_LOG), "\n===== " + new Date().toISOString() + "  " + String(sessionID || "").slice(0, 16) + " =====\n" + String(text || "") + "\n") } catch {}
 }
 function buildArchiveDirective(goal, n) {
   // Domain-agnostic: never name a web-only file (xss-decision-map.md …) — that was wrong on a
@@ -1292,6 +1304,6 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
-  folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  folderReminderDue, folderOnly, logSent, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
   normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }
