@@ -354,6 +354,13 @@ console.log("# duplicate-message guard")
   let r2 = []; for (let i = 0; i < 20; i++) r2 = rememberBody(r2, "msg " + i)
   ok(r2.length <= 12, "rememberBody caps the recent store") }
 
+console.log("# script execution counts as a target action regardless of tool name")
+{ const { isTargetTool } = _test
+  ok(isTargetTool("exec", { command: 'python "C:/bug bounty/research/v32/SSRF/probe_oracle.py"' }, "") === true, "python probe file counts even when tool is named 'exec'")
+  ok(isTargetTool("weirdtool", { command: "node run_probe.js" }, "") === true, "node script run counts under an unknown tool name")
+  ok(isTargetTool("shell", { command: 'cd "C:/x"; ls' }, "") === false, "pure navigation still does not count")
+  ok(isTargetTool("read", { path: "C:/x/security-archive-complete-2026-12-20/sqli.md" }, "y".repeat(800)) === false, "an archive read still does not count as target work") }
+
 console.log("# byte-aware folder staleness (token read does not reset, substantial read does)")
 { const { archiveStaleness } = _test
   const A = "C:/x/security-archive-complete-2026-12-20/sqli.md"

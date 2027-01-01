@@ -582,6 +582,10 @@ function isTargetTool(name, input, output) {
   // Domain-agnostic: any substantive, non-archive shell/file/tool action over the target counts as
   // hunting work (reading/grepping target code, forge/hardhat/slither/cast, a PoC script, a test run).
   if (TARGET_NAME_RE.test(nm) && (cmd || (input && (input.filePath || input.path || input.pattern)))) return true
+  // Build-agnostic catch-all: ANY substantive shell/exec command counts as an action, whatever the tool
+  // is named (some OpenCode builds name the shell tool something not in TARGET_NAME_RE, so a
+  // `python probe.py` that hides its HTTP request inside a file would otherwise never be counted).
+  if (cmd && !isNavOnly(cmd)) return true
   return false
 }
 // Did this tool call READ the offline archive (a grep/cat/read/find over repo-extracts / the
@@ -1314,7 +1318,7 @@ export const _infra = {
 
 
 // ===== event-driven runtime (index.js) =====
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v45).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v46).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -1370,7 +1374,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v45"
+const VERSION = "v46"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",

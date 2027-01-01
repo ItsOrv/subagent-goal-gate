@@ -580,6 +580,10 @@ function isTargetTool(name, input, output) {
   // Domain-agnostic: any substantive, non-archive shell/file/tool action over the target counts as
   // hunting work (reading/grepping target code, forge/hardhat/slither/cast, a PoC script, a test run).
   if (TARGET_NAME_RE.test(nm) && (cmd || (input && (input.filePath || input.path || input.pattern)))) return true
+  // Build-agnostic catch-all: ANY substantive shell/exec command counts as an action, whatever the tool
+  // is named (some OpenCode builds name the shell tool something not in TARGET_NAME_RE, so a
+  // `python probe.py` that hides its HTTP request inside a file would otherwise never be counted).
+  if (cmd && !isNavOnly(cmd)) return true
   return false
 }
 // Did this tool call READ the offline archive (a grep/cat/read/find over repo-extracts / the
