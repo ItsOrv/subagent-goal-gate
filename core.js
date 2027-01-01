@@ -592,7 +592,10 @@ function isTargetTool(name, input, output) {
 function isArchiveRead(name, input) {
   const inStr = JSON.stringify(input || {})
   if (!mentionsArchive(inStr)) return false
-  if (/https?:\/\/|\bcurl\b|\bwget\b/i.test(inStr)) return false   // fetching over network ≠ reading the local archive
+  // Running a script or touching the network is NOT a folder consult, even if the command names the
+  // archive path (e.g. a python probe that opens an archive file but ALSO fires requests at the target —
+  // that is hunting work, not reading the folder). Only a plain read/cat/grep of an archive file counts.
+  if (/https?:\/\/|\b(curl|wget|python3?|node|deno|bun|php|ruby|perl|pwsh|powershell|socket|urllib|requests|fetch|axios|subprocess|httpx|aiohttp)\b/i.test(inStr)) return false
   return true
 }
 // Pure: measure how "blind" the subagent is running — how many TARGET requests it has fired since

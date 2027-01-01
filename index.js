@@ -1,4 +1,4 @@
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v46).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v47).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -71,7 +71,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v46"
+const VERSION = "v47"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",

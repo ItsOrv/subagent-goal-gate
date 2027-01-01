@@ -354,6 +354,17 @@ console.log("# duplicate-message guard")
   let r2 = []; for (let i = 0; i < 20; i++) r2 = rememberBody(r2, "msg " + i)
   ok(r2.length <= 12, "rememberBody caps the recent store") }
 
+console.log("# a script that names the archive path but runs code / hits target is NOT a folder read")
+{ const { isArchiveRead, isTargetTool, archiveStaleness } = _test
+  const A = "C:/bug bounty/security-archive-complete-2026-12-20"
+  const probe = { command: "$env:PYTHONUTF8='1'; @' import socket,urllib3; root=r\"" + A + "\"; open(root+\"/cve.yaml\").read(); s.request(...) '@ | python -u -" }
+  ok(isArchiveRead("shell", probe) === false, "python probe that names the archive path but runs code is NOT a folder read")
+  ok(isTargetTool("shell", probe, "") === true, "...and it counts as target work instead")
+  ok(isArchiveRead("read", { path: A + "/repo-extracts/cve.yaml" }) === true, "a plain read-tool of an archive file still counts as a genuine folder read")
+  // a run of 6 probes that each merely name the archive path no longer resets -> counter climbs past 5
+  const evs = Array.from({length:6}, () => probe).map(p => ({ name: "shell", input: p, output: "HTTP 200" }))
+  ok(archiveStaleness(evs).targetsSinceArchive === 6, "archive-path-naming probes no longer reset the counter") }
+
 console.log("# script execution counts as a target action regardless of tool name")
 { const { isTargetTool } = _test
   ok(isTargetTool("exec", { command: 'python "C:/bug bounty/research/v32/SSRF/probe_oracle.py"' }, "") === true, "python probe file counts even when tool is named 'exec'")
