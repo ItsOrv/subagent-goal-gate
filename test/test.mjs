@@ -354,6 +354,11 @@ console.log("# duplicate-message guard")
   let r2 = []; for (let i = 0; i < 20; i++) r2 = rememberBody(r2, "msg " + i)
   ok(r2.length <= 12, "rememberBody caps the recent store") }
 
+console.log("# genuineness judge prompt: allows GENUINE, guard-only, shows read size")
+{ const { buildFolderGenuinePrompt } = _test
+  const p = buildFolderGenuinePrompt("find RCE", ["shell python probe.py", "shell curl t/x"], "read cve.yaml", 120, ["old warn"])
+  ok(/\[it read 120 bytes\]/.test(p) && /EXACTLY: GENUINE/.test(p) && /TOKEN:/.test(p) && /Do NOT name a file/.test(p) && /do not reuse earlier warnings/.test(p), "genuineness prompt shows read bytes, allows GENUINE/TOKEN, stays guard-only, avoids repeats") }
+
 console.log("# a script that names the archive path but runs code / hits target is NOT a folder read")
 { const { isArchiveRead, isTargetTool, archiveStaleness } = _test
   const A = "C:/bug bounty/security-archive-complete-2026-12-20"

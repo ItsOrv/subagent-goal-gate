@@ -786,7 +786,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt, normalizeBody, isDuplicateBody, rememberBody }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, buildFolderGenuinePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt, normalizeBody, isDuplicateBody, rememberBody }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -850,6 +850,25 @@ function decorateNudge(text, n, nowMs) {
   const tag = (djb2(body).slice(0, 4) + (nowMs || Date.now()).toString(36).slice(-4))
   out += "\n[gate-ref " + n + "-" + tag + "]"
   return out
+}
+
+// Judge whether a folder read that FOLLOWED a warning was genuine or a token gesture to game the gate.
+// Guard-only: judges behaviour, never prescribes the next step. Returns "GENUINE" or "TOKEN: <warning>".
+function buildFolderGenuinePrompt(goal, priorActions, readLabel, readBytes, previous = []) {
+  return [
+    "You are a GUARD. You earlier warned ONE sub-agent to consult the offline research folder because it",
+    "was working the target without using it. The actions that triggered that warning:",
+    ((priorActions || []).slice(0, 6).map(a => "  - " + String(a).slice(0, 140)).join("\n")) || "  (unknown)",
+    "In response it did this folder read: " + String(readLabel).slice(0, 200) + "  [it read " + readBytes + " bytes].",
+    "Its GOAL (context only): " + String(goal || "").slice(0, 160),
+    "Judge ONE thing: was this a GENUINE consultation (it actually opened and took in a relevant technique/",
+    "payload it can apply) or a TOKEN gesture (a tiny or off-topic open just to satisfy you, after which it",
+    "resumes the same work unchanged)? A very small read, or one unrelated to what it was doing, is a token gesture.",
+    "If genuine, reply with EXACTLY: GENUINE",
+    "Otherwise reply: TOKEN: <1-2 sentences, addressed as 'you', saying you only opened the folder for show and",
+    "must actually mine it for the technique that fits what you are doing, and use it>. Do NOT name a file,",
+    "payload, technique or the next step." + (previous.length ? " Vary your wording; do not reuse earlier warnings." : " Vary your wording."),
+  ].join("\n")
 }
 
 // Pure: build the prompt for the LLM reviewer. It writes a SHORT, SPECIFIC critique of THIS turn
@@ -1313,6 +1332,6 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
-  folderReminderDue, folderOnly, logSent, chatVisible, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  folderReminderDue, folderOnly, logSent, chatVisible, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildFolderGenuinePrompt, buildArchiveDirective,
   normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }

@@ -1,4 +1,4 @@
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v47).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v48).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -27,7 +27,7 @@ const {
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT,
   addPolicy, operatorPolicy, GUARD_CONTROL_TITLE,
   ARCH_ROOT, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, CONTINUE_MS,
-  folderReminderDue, folderOnly, logSent, chatVisible, recoverDelay, isStopOrder, buildResumePrompt,
+  folderReminderDue, folderOnly, logSent, chatVisible, buildFolderGenuinePrompt, recoverDelay, isStopOrder, buildResumePrompt,
   normalizeBody, isDuplicateBody, rememberBody, ARCHIVE_EVERY, RECOVER_MS,
 } = _infra
 
@@ -71,7 +71,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v47"
+const VERSION = "v48"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",
@@ -171,17 +171,43 @@ async function onToolResult(ctx, e) {
   if (!fresh.length) return
   st.lastJudgedToolId = fresh[fresh.length - 1].id
 
-  const stale = archiveStaleness(evs), remind = folderReminderDue(stale, st)
-  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
-
   const rv = reviewer(ctx), rm = reviewModel()
   const canLlm = !!(rm && rv) && !scriptMode()
+  const stale = archiveStaleness(evs)
+
+  // GENUINENESS JUDGE: when a folder warning is outstanding and the agent has since done a NEW archive
+  // read, the guard judges whether that read was a real consultation or a token "open-a-file-to-satisfy-
+  // the-gate" gesture before resuming the same work. Guard-only: it judges behaviour, it does NOT tell the
+  // agent what to do next. This is what catches the agent gaming the gate. Fires even inside the cooldown.
+  if (canLlm && st.warnOutstanding) {
+    let lastRead = null
+    for (let i = evs.length - 1; i >= 0; i--) { const e = evs[i]; if (e.id && isArchiveRead(e.name, e.input)) { lastRead = e; break } }
+    if (lastRead && lastRead.id !== st.lastJudgedReadId) {
+      st.lastJudgedReadId = lastRead.id
+      const bytes = (lastRead.output || "").length
+      const readLabel = (lastRead.name || "read") + " " + toolTextOf(lastRead.input)
+      let verdict = ""
+      try { verdict = String(await withTimeout(rv(rm, withPolicy(buildFolderGenuinePrompt(goal, st.warnActions || [], readLabel, bytes, st.sentBodies || []))), REVIEW_TIMEOUT_MS) || "").trim() } catch {}
+      if (/^genuine\b/i.test(verdict)) { st.warnOutstanding = false; log("FOLDER-GENUINE", sessionID.slice(0, 14), "bytes", bytes); persist(g); return }
+      const body = verdict.replace(/^token[\s:\-]*/i, "").trim()
+      if (body.length >= 20 && !isDuplicateBody(st.sentBodies, "⚡ SUBAGENT-GOAL-GATE (folder): " + body)) {
+        st.respSteers++; st.lastRespSteerTs = Date.now()
+        const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (folder): " + body + " (" + ARCH_ROOT + ")", st.respSteers)
+        log("FOLDER-THEATER", sessionID.slice(0, 14), "bytes", bytes, "via", r.via); return
+      }
+    }
+  }
+
+  const remind = folderReminderDue(stale, st)
+  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
 
   // FOLDER WATCH (deterministic trigger, LLM only writes the wording): after ARCHIVE_EVERY target actions
   // with NO substantial folder read (a token open does not reset — see archiveStaleness), warn. The gate
   // decides WHETHER to warn by counting what it captured itself; the LLM never decides, it only phrases.
   if (remind) {
     st.folderRemindedAt = stale.targetsSinceArchive; st.lastRespSteerTs = Date.now()
+    st.warnOutstanding = true
+    st.warnActions = fresh.map(x => (x.name || "tool") + " " + (x.input?.command || x.input?.url || JSON.stringify(x.input || {}))).slice(0, 6)
     let directive = null
     if (canLlm) {
       const recent = fresh.map(x => (x.name || "tool") + " " + (x.input?.command || x.input?.url || JSON.stringify(x.input || {}))).filter(Boolean)

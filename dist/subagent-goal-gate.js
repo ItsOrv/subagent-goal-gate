@@ -788,7 +788,7 @@ function parseTargets(text) {
   return t
 }
 
-export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt, normalizeBody, isDuplicateBody, rememberBody }
+export const _test = { textOf, isStopDeclaration, parseLedger, checkContract, decide, plan, latestId, shouldEarlySkip, resolveArchivePath, sendWithFallback, getGoal, isGiveup, checkRequestLog, governs, parseTargets, buildReviewPrompt, reviewMessage, reviewer, extractToolEvents, toolTextOf, isTargetTool, buildResponseJudgePrompt, parseJudge, detectStrongSignal, strongDirective, buildSignalDirectivePrompt, buildSignalConfirmPrompt, hasPositiveFinding, buildArchiveBlindPrompt, buildFolderGenuinePrompt, decorateNudge, escalationClause, reviewerApiName, isArchiveRead, archiveStaleness, buildArchiveDirective, mentionsArchive, getSubgoal, buildSubgoalJudgePrompt, asstReasoning, llmBackedOff, collectArchivePaths, underArchive, resolveArchiveCandidates, continueDue, archiveBlindDue, getControlPolicies, withPolicy, operatorPolicy, folderReminderDue, folderOnly, classifyActions, buildFolderAuditPrompt, AUDIT_EVERY, recoverDelay, isStopOrder, buildResumePrompt, normalizeBody, isDuplicateBody, rememberBody }
 
 // ── runtime glue ─────────────────────────────────────────────────────────────
 
@@ -852,6 +852,25 @@ function decorateNudge(text, n, nowMs) {
   const tag = (djb2(body).slice(0, 4) + (nowMs || Date.now()).toString(36).slice(-4))
   out += "\n[gate-ref " + n + "-" + tag + "]"
   return out
+}
+
+// Judge whether a folder read that FOLLOWED a warning was genuine or a token gesture to game the gate.
+// Guard-only: judges behaviour, never prescribes the next step. Returns "GENUINE" or "TOKEN: <warning>".
+function buildFolderGenuinePrompt(goal, priorActions, readLabel, readBytes, previous = []) {
+  return [
+    "You are a GUARD. You earlier warned ONE sub-agent to consult the offline research folder because it",
+    "was working the target without using it. The actions that triggered that warning:",
+    ((priorActions || []).slice(0, 6).map(a => "  - " + String(a).slice(0, 140)).join("\n")) || "  (unknown)",
+    "In response it did this folder read: " + String(readLabel).slice(0, 200) + "  [it read " + readBytes + " bytes].",
+    "Its GOAL (context only): " + String(goal || "").slice(0, 160),
+    "Judge ONE thing: was this a GENUINE consultation (it actually opened and took in a relevant technique/",
+    "payload it can apply) or a TOKEN gesture (a tiny or off-topic open just to satisfy you, after which it",
+    "resumes the same work unchanged)? A very small read, or one unrelated to what it was doing, is a token gesture.",
+    "If genuine, reply with EXACTLY: GENUINE",
+    "Otherwise reply: TOKEN: <1-2 sentences, addressed as 'you', saying you only opened the folder for show and",
+    "must actually mine it for the technique that fits what you are doing, and use it>. Do NOT name a file,",
+    "payload, technique or the next step." + (previous.length ? " Vary your wording; do not reuse earlier warnings." : " Vary your wording."),
+  ].join("\n")
 }
 
 // Pure: build the prompt for the LLM reviewer. It writes a SHORT, SPECIFIC critique of THIS turn
@@ -1315,13 +1334,13 @@ export const _infra = {
   log, enabled, stopped, scriptMode, reviewModel, reviewer, withTimeout, fsp,
   loadState, saveState, loadTargetsFile, decorateNudge, NUDGE_TEXT, addPolicy, operatorPolicy, getControlPolicies,
   ARCH_ROOT, V32, GUARD_CONTROL_TITLE, REVIEW_TIMEOUT_MS, RESP_COOLDOWN_MS, ARCHIVE_STALE_LIMIT, ARCHIVE_PUSH_CAP, CONTINUE_MS,
-  folderReminderDue, folderOnly, logSent, chatVisible, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildArchiveDirective,
+  folderReminderDue, folderOnly, logSent, chatVisible, ARCHIVE_EVERY, recoverDelay, isStopOrder, buildResumePrompt, buildArchiveBlindPrompt, buildFolderGenuinePrompt, buildArchiveDirective,
   normalizeBody, isDuplicateBody, rememberBody, archiveStaleness, ARCHIVE_EVERY, RECOVER_MS,
 }
 
 
 // ===== event-driven runtime (index.js) =====
-// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v47).
+// subagent-goal-gate — EVENT-DRIVEN supervisor for OpenCode v2 bug-hunting sub-agents (v48).
 //
 // Rewritten from the old 20s poll loop to react in REAL TIME, the way sst/opencode's own supervisor
 // plugins do (ctx.event.subscribe + ctx.tool.hook("execute.after")). The poll version only looked
@@ -1377,7 +1396,7 @@ async function send(ctx, g, st, sessionID, body, counter, delivery = "steer") {
   return r
 }
 
-const VERSION = "v47"
+const VERSION = "v48"
 const GATE_DONE_RE = /\bSUBAGENT-DONE\b/i
 const SETTLE_MS = 4000          // after a turn-end event, wait briefly in case a queued msg restarts it
 const EVT = ["session.execution.started", "session.execution.succeeded", "session.execution.failed",
@@ -1477,17 +1496,43 @@ async function onToolResult(ctx, e) {
   if (!fresh.length) return
   st.lastJudgedToolId = fresh[fresh.length - 1].id
 
-  const stale = archiveStaleness(evs), remind = folderReminderDue(stale, st)
-  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
-
   const rv = reviewer(ctx), rm = reviewModel()
   const canLlm = !!(rm && rv) && !scriptMode()
+  const stale = archiveStaleness(evs)
+
+  // GENUINENESS JUDGE: when a folder warning is outstanding and the agent has since done a NEW archive
+  // read, the guard judges whether that read was a real consultation or a token "open-a-file-to-satisfy-
+  // the-gate" gesture before resuming the same work. Guard-only: it judges behaviour, it does NOT tell the
+  // agent what to do next. This is what catches the agent gaming the gate. Fires even inside the cooldown.
+  if (canLlm && st.warnOutstanding) {
+    let lastRead = null
+    for (let i = evs.length - 1; i >= 0; i--) { const e = evs[i]; if (e.id && isArchiveRead(e.name, e.input)) { lastRead = e; break } }
+    if (lastRead && lastRead.id !== st.lastJudgedReadId) {
+      st.lastJudgedReadId = lastRead.id
+      const bytes = (lastRead.output || "").length
+      const readLabel = (lastRead.name || "read") + " " + toolTextOf(lastRead.input)
+      let verdict = ""
+      try { verdict = String(await withTimeout(rv(rm, withPolicy(buildFolderGenuinePrompt(goal, st.warnActions || [], readLabel, bytes, st.sentBodies || []))), REVIEW_TIMEOUT_MS) || "").trim() } catch {}
+      if (/^genuine\b/i.test(verdict)) { st.warnOutstanding = false; log("FOLDER-GENUINE", sessionID.slice(0, 14), "bytes", bytes); persist(g); return }
+      const body = verdict.replace(/^token[\s:\-]*/i, "").trim()
+      if (body.length >= 20 && !isDuplicateBody(st.sentBodies, "⚡ SUBAGENT-GOAL-GATE (folder): " + body)) {
+        st.respSteers++; st.lastRespSteerTs = Date.now()
+        const r = await send(ctx, g, st, sessionID, "⚡ SUBAGENT-GOAL-GATE (folder): " + body + " (" + ARCH_ROOT + ")", st.respSteers)
+        log("FOLDER-THEATER", sessionID.slice(0, 14), "bytes", bytes, "via", r.via); return
+      }
+    }
+  }
+
+  const remind = folderReminderDue(stale, st)
+  if (Date.now() - (st.lastRespSteerTs || 0) < RESP_COOLDOWN_MS) { persist(g); return }
 
   // FOLDER WATCH (deterministic trigger, LLM only writes the wording): after ARCHIVE_EVERY target actions
   // with NO substantial folder read (a token open does not reset — see archiveStaleness), warn. The gate
   // decides WHETHER to warn by counting what it captured itself; the LLM never decides, it only phrases.
   if (remind) {
     st.folderRemindedAt = stale.targetsSinceArchive; st.lastRespSteerTs = Date.now()
+    st.warnOutstanding = true
+    st.warnActions = fresh.map(x => (x.name || "tool") + " " + (x.input?.command || x.input?.url || JSON.stringify(x.input || {}))).slice(0, 6)
     let directive = null
     if (canLlm) {
       const recent = fresh.map(x => (x.name || "tool") + " " + (x.input?.command || x.input?.url || JSON.stringify(x.input || {}))).filter(Boolean)
